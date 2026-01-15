@@ -1,0 +1,1049 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import signal
+import sqlite3
+from typing import Any
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from .config import get_settings
+from .db import connect, init_db
+from .embeddings import EmbeddingServerClient
+from .index_qdrant import index_messages
+from .openai_compat import OpenAICompatClient
+from .pipelines import DEFAULT_PIPELINE_KEY, get_pipeline
+from .qdrant import QdrantFacade, collection_for_flow
+from .telegram_ingest import ingest as telegram_ingest
+from .telegram_login_demo import run_telegram_login
+from .telegram_desktop_import import import_telegram_desktop_export
+from .tg_catalog import sync_catalog, catalog_snapshot
+
+
+app = typer.Typer(no_args_is_help=True)
+console = Console()
+
+
+def _ensure_qdrant_collection(
+    *,
+    flow_name: str,
+    settings,
+) -> str:
+    from qdrant_client import QdrantClient
+    from qdrant_client.http import models as qm
+
+    collection = collection_for_flow(flow_name)
+
+    qc = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+    q = QdrantFacade(client=qc)
+
+    if not qc.collection_exists(collection):
+        try:
+            emb = EmbeddingServerClient(
+                base_url=settings.resolved_embeddings_base_url(),
+                api_key=settings.resolved_embeddings_api_key(),
+                endpoint=settings.embeddings_endpoint,
+                api_key_header=settings.embeddings_api_key_header,
+            )
+            sample_vec = emb.embed(
+                texts=["ping"],
+                model=settings.embeddings_model,
+                batch_size=settings.embeddings_batch_size,
+                normalize_embeddings=settings.embeddings_normalize,
+            )[0]
+            vector_size = len(sample_vec)
+        except Exception:
+            if settings.embeddings_vector_size is None:
+                raise
+            vector_size = int(settings.embeddings_vector_size)
+        q.ensure_collection(name=collection, vector_size=vector_size, distance=qm.Distance.COSINE)
+    return collection
+
+def _resolve_vllm_chat_model(llm: OpenAICompatClient, configured: str | None) -> str:
+    if configured:
+        return configured
+    models = llm.models()
+    if not models:
+        raise typer.BadParameter("vLLM вернул пустой список моделей по /v1/models. Укажите VLLM_CHAT_MODEL вручную.")
+    mid = models[0].get("id")
+    if not mid:
+        raise typer.BadParameter("Не удалось прочитать id модели из /v1/models. Укажите VLLM_CHAT_MODEL вручную.")
+    console.print(f"[yellow]VLLM_CHAT_MODEL не задан — использую первую модель из /v1/models:[/yellow] {mid}")
+    return str(mid)
+
+
+@app.command("init-db")
+def init_db_cmd() -> None:
+    """Инициализировать локальную SQLite (схема + мета)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    console.print(f"[green]OK[/green] SQLite инициализирована: {s.sqlite_path}")
+
+
+@app.command("telegram-login")
+def telegram_login_cmd() -> None:
+    """Примитивный логин Telethon: создать/обновить файл сессии и выйти."""
+    s = get_settings()
+    if s.telegram_api_id is None or not s.telegram_api_hash:
+        raise typer.BadParameter("Для telegram-login нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+    run_telegram_login(
+        session_path=s.telegram_session_path,
+        api_id=s.telegram_api_id,
+        api_hash=s.telegram_api_hash,
+        phone=s.telegram_api_phone,
+    )
+
+
+@app.command("ingest")
+def ingest_cmd(
+    limit_chats: int | None = typer.Option(None, help="Сколько диалогов обработать (для отладки)."),
+    per_chat_limit_messages: int | None = typer.Option(
+        None, help="Ограничить количество сообщений на чат (для отладки)."
+    ),
+    login: str = typer.Option(
+        "code",
+        "--login",
+        help="Способ логина: code (по коду) или qr (по QR, если SentCodeTypeApp не доставляется).",
+    ),
+    force_sms: bool = typer.Option(
+        False,
+        "--force-sms",
+        help="(Устарело в Telethon) Попытаться форсировать SMS-код. Скорее всего не сработает; используйте --login qr.",
+    ),
+) -> None:
+    """Выгрузить сообщения из Telegram в локальную SQLite (инкрементально)."""
+    s = get_settings()
+    if s.telegram_api_id is None or not s.telegram_api_hash:
+        raise typer.BadParameter("Для ingest через Telegram API нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+
+    stats = asyncio.run(
+        telegram_ingest(
+            conn=conn,
+            session_path=s.telegram_session_path,
+            api_id=s.telegram_api_id,
+            api_hash=s.telegram_api_hash,
+            limit_chats=limit_chats,
+            only_chat_ids=None,
+            per_chat_limit_messages=per_chat_limit_messages,
+            batch_size=s.ingest_batch_size,
+            login_method=login,
+            force_sms=force_sms,
+        )
+    )
+    console.print(
+        f"[green]OK[/green] Чатов обработано: {stats.chats_processed}, новых сообщений записано: {stats.messages_inserted}"
+    )
+
+@app.command("sync-dialogs")
+def sync_dialogs_cmd(
+    limit_dialogs: int | None = typer.Option(None, help="Сколько диалогов синхронизировать (для отладки)."),
+    commit_every: int = typer.Option(50, help="Как часто коммитить SQLite (каждые N диалогов). Нужно для stop/resume."),
+    progress_every: int = typer.Option(25, help="Как часто печатать прогресс (каждые N диалогов)."),
+) -> None:
+    """Синхронизировать каталог Telegram: папки (filters) и список диалогов."""
+    s = get_settings()
+    if s.telegram_api_id is None or not s.telegram_api_hash:
+        raise typer.BadParameter("Для sync-dialogs нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+
+    cancelled = {"flag": False}
+
+    def _on_term(signum, frame) -> None:  # noqa: ANN001
+        cancelled["flag"] = True
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    def emit(payload: dict[str, Any]) -> None:
+        # Машиночитаемый прогресс для UI.
+        print("@@progress " + json.dumps(payload, ensure_ascii=False), flush=True)
+
+    stats = asyncio.run(
+        sync_catalog(
+            conn=conn,
+            session_path=s.telegram_session_path,
+            api_id=s.telegram_api_id,
+            api_hash=s.telegram_api_hash,
+            limit_dialogs=limit_dialogs,
+            progress=emit,
+            should_cancel=lambda: bool(cancelled["flag"]),
+            commit_every=commit_every,
+            progress_every=progress_every,
+        )
+    )
+    if stats.cancelled:
+        console.print(
+            f"[yellow]CANCELLED[/yellow] dialogs={stats.dialogs_upserted} folders={stats.folders_upserted} links={stats.folder_links_upserted} (можно просто запустить sync-dialogs снова)"
+        )
+    else:
+        console.print(
+            f"[green]OK[/green] dialogs={stats.dialogs_upserted} folders={stats.folders_upserted} links={stats.folder_links_upserted}"
+        )
+
+
+@app.command("catalog-json")
+def catalog_json_cmd() -> None:
+    """Вывести JSON snapshot каталога (папки/диалоги/каналы) из SQLite."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    import json as _json
+    print(_json.dumps(catalog_snapshot(conn), ensure_ascii=False))
+
+
+@app.command("flow-create")
+def flow_create_cmd(
+    name: str = typer.Argument(..., help="Имя потока (ваша структура)."),
+    pipeline: str | None = typer.Option(None, "--pipeline", help="Pipeline для потока."),
+) -> None:
+    """Создать новый поток (ваша структура для группировки диалогов)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    pipeline_key = pipeline
+    if pipeline_key is not None and get_pipeline(pipeline_key) is None:
+        raise typer.BadParameter(f"Неизвестный pipeline: {pipeline_key}")
+    conn.execute(
+        "INSERT INTO flows(name, created_at, pipeline_key) VALUES(?, datetime('now'), ?);",
+        (name, pipeline_key),
+    )
+    conn.commit()
+    console.print(f"[green]OK[/green] поток создан: {name} (pipeline={pipeline_key})")
+    try:
+        _ensure_qdrant_collection(flow_name=name, settings=s)
+    except Exception as e:
+        console.print(f"[yellow]WARN[/yellow] не удалось синхронизировать коллекцию Qdrant: {e}")
+
+
+@app.command("flow-add")
+def flow_add_cmd(
+    name: str = typer.Argument(..., help="Имя потока."),
+    dialog_id: int = typer.Argument(..., help="dialog_id из catalog-json."),
+) -> None:
+    """Добавить диалог в поток."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    row = conn.execute("SELECT flow_id FROM flows WHERE name=?", (name,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: {name}")
+    fid = int(row["flow_id"])
+    conn.execute("INSERT OR IGNORE INTO flow_dialogs(flow_id, dialog_id) VALUES(?, ?);", (fid, int(dialog_id)))
+    conn.commit()
+    console.print(f"[green]OK[/green] добавлен диалог {dialog_id} в поток {name}")
+
+
+@app.command("flow-remove")
+def flow_remove_cmd(
+    name: str = typer.Argument(..., help="Имя потока."),
+    dialog_id: int = typer.Argument(..., help="dialog_id из catalog-json."),
+) -> None:
+    """Удалить диалог из потока."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    row = conn.execute("SELECT flow_id FROM flows WHERE name=?", (name,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: {name}")
+    fid = int(row["flow_id"])
+    conn.execute("DELETE FROM flow_dialogs WHERE flow_id=? AND dialog_id=?;", (fid, int(dialog_id)))
+    conn.commit()
+    console.print(f"[green]OK[/green] удалён диалог {dialog_id} из потока {name}")
+
+
+@app.command("flow-rename-id")
+def flow_rename_id_cmd(
+    flow_id: int = typer.Argument(..., help="flow_id из catalog-json."),
+    name: str = typer.Argument(..., help="Новое имя потока."),
+) -> None:
+    """Переименовать поток по flow_id."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    fid = int(flow_id)
+    row = conn.execute(
+        "SELECT flow_id, name FROM flows WHERE flow_id=?",
+        (fid,),
+    ).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: flow_id={fid}")
+    old_name = str(row["name"])
+    new_name = str(name)
+    try:
+        conn.execute("UPDATE flows SET name=? WHERE flow_id=?;", (new_name, fid))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        raise typer.BadParameter(f"Имя потока уже занято: {new_name}")
+    console.print(f"[green]OK[/green] поток переименован: flow_id={fid} → {new_name}")
+    if old_name != new_name:
+        old_collection = collection_for_flow(old_name)
+        conn.execute("DELETE FROM qdrant_index WHERE collection=?;", (old_collection,))
+        conn.commit()
+        try:
+            _ensure_qdrant_collection(flow_name=new_name, settings=s)
+        except Exception as e:
+            console.print(f"[yellow]WARN[/yellow] не удалось синхронизировать коллекцию Qdrant: {e}")
+        try:
+            from qdrant_client import QdrantClient
+
+            qc = QdrantClient(url=s.qdrant_url, api_key=s.qdrant_api_key)
+            if qc.collection_exists(old_collection):
+                qc.delete_collection(collection_name=old_collection)
+        except Exception as e:
+            console.print(f"[yellow]WARN[/yellow] не удалось удалить старую коллекцию Qdrant: {e}")
+        console.print("[yellow]INFO[/yellow] После переименования нужно запустить index для нового имени коллекции.")
+
+
+@app.command("flow-set-pipeline-id")
+def flow_set_pipeline_id_cmd(
+    flow_id: int = typer.Argument(..., help="flow_id из catalog-json."),
+    pipeline: str = typer.Argument(..., help="Pipeline для потока."),
+) -> None:
+    """Назначить pipeline для потока по flow_id."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    fid = int(flow_id)
+    row = conn.execute("SELECT flow_id FROM flows WHERE flow_id=?", (fid,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: flow_id={fid}")
+    if get_pipeline(pipeline) is None:
+        raise typer.BadParameter(f"Неизвестный pipeline: {pipeline}")
+    conn.execute("UPDATE flows SET pipeline_key=? WHERE flow_id=?;", (pipeline, fid))
+    conn.commit()
+    console.print(f"[green]OK[/green] pipeline назначен: flow_id={fid} → {pipeline}")
+
+
+@app.command("flow-clear-pipeline-id")
+def flow_clear_pipeline_id_cmd(
+    flow_id: int = typer.Argument(..., help="flow_id из catalog-json."),
+) -> None:
+    """Сбросить pipeline для потока (не определён)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    fid = int(flow_id)
+    row = conn.execute("SELECT flow_id FROM flows WHERE flow_id=?", (fid,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: flow_id={fid}")
+    conn.execute("UPDATE flows SET pipeline_key=NULL WHERE flow_id=?;", (fid,))
+    conn.commit()
+    console.print(f"[green]OK[/green] pipeline сброшен: flow_id={fid}")
+
+
+@app.command("flow-sync-qdrant")
+def flow_sync_qdrant_cmd(
+    flow: str | None = typer.Option(None, "--flow", help="Синхронизировать только один поток по имени."),
+) -> None:
+    """Синхронизировать потоки с коллекциями Qdrant (создание + актуализация алиасов)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    rows = conn.execute("SELECT flow_id, name FROM flows ORDER BY flow_id;").fetchall()
+    if flow:
+        rows = [r for r in rows if str(r["name"]) == flow]
+        if not rows:
+            raise typer.BadParameter(f"Поток не найден: {flow}")
+    if not rows:
+        console.print("[yellow]WARN[/yellow] Нет потоков для синхронизации.")
+        return
+    ok = 0
+    for r in rows:
+        name = str(r["name"])
+        try:
+            collection = _ensure_qdrant_collection(flow_name=name, settings=s)
+            ok += 1
+            console.print(f"[green]OK[/green] поток '{name}' → {collection}")
+        except Exception as e:
+            console.print(f"[yellow]WARN[/yellow] поток '{name}': {e}")
+    console.print(f"[green]OK[/green] синхронизировано потоков: {ok}/{len(rows)}")
+
+
+@app.command("flow-delete-id")
+def flow_delete_id_cmd(
+    flow_id: int = typer.Argument(..., help="flow_id из catalog-json."),
+) -> None:
+    """Удалить поток по flow_id (вместе со связями flow_dialogs)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    fid = int(flow_id)
+    row = conn.execute("SELECT flow_id, name FROM flows WHERE flow_id=?", (fid,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: flow_id={fid}")
+    name = str(row["name"])
+    conn.execute("DELETE FROM flow_dialogs WHERE flow_id=?;", (fid,))
+    conn.execute("DELETE FROM flows WHERE flow_id=?;", (fid,))
+    conn.commit()
+    console.print(f"[green]OK[/green] поток удалён: flow_id={fid} ({name})")
+    try:
+        from qdrant_client import QdrantClient
+
+        qc = QdrantClient(url=s.qdrant_url, api_key=s.qdrant_api_key)
+        coll = collection_for_flow(name)
+        if qc.collection_exists(coll):
+            qc.delete_collection(collection_name=coll)
+    except Exception as e:
+        console.print(f"[yellow]WARN[/yellow] не удалось удалить коллекцию Qdrant: {e}")
+
+
+@app.command("flow-dialog-add-id")
+def flow_dialog_add_id_cmd(
+    flow_id: int = typer.Argument(..., help="flow_id из catalog-json."),
+    dialog_id: int = typer.Argument(..., help="dialog_id из catalog-json."),
+) -> None:
+    """Добавить диалог в поток по flow_id (удобно для UI)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    fid = int(flow_id)
+    did = int(dialog_id)
+    row = conn.execute("SELECT flow_id FROM flows WHERE flow_id=?", (fid,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: flow_id={fid}")
+    conn.execute("INSERT OR IGNORE INTO flow_dialogs(flow_id, dialog_id) VALUES(?, ?);", (fid, did))
+    conn.commit()
+    console.print(f"[green]OK[/green] добавлен диалог {did} в поток flow_id={fid}")
+
+
+@app.command("flow-dialog-remove-id")
+def flow_dialog_remove_id_cmd(
+    flow_id: int = typer.Argument(..., help="flow_id из catalog-json."),
+    dialog_id: int = typer.Argument(..., help="dialog_id из catalog-json."),
+) -> None:
+    """Удалить диалог из потока по flow_id (удобно для UI)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    fid = int(flow_id)
+    did = int(dialog_id)
+    row = conn.execute("SELECT flow_id FROM flows WHERE flow_id=?", (fid,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: flow_id={fid}")
+    conn.execute("DELETE FROM flow_dialogs WHERE flow_id=? AND dialog_id=?;", (fid, did))
+    conn.commit()
+    console.print(f"[green]OK[/green] удалён диалог {did} из потока flow_id={fid}")
+
+
+@app.command("avatar-fetch")
+def avatar_fetch_cmd(
+    dialog_id: int = typer.Argument(..., help="dialog_id из catalog-json."),
+) -> None:
+    """Скачать аватарку диалога/канала/юзера в .local/avatars и вывести путь к файлу.
+
+    Кэш: файл именуется dialog_id + photo_id. Если photo_id не задан — выводим пустую строку.
+    """
+    s = get_settings()
+    if s.telegram_api_id is None or not s.telegram_api_hash:
+        raise typer.BadParameter("Для avatar-fetch нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+
+    did = int(dialog_id)
+    row = conn.execute(
+        "SELECT dialog_id, dialog_type, photo_id FROM tg_dialogs WHERE dialog_id=?;",
+        (did,),
+    ).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"dialog_id не найден в tg_dialogs: {did} (сначала сделайте sync-dialogs)")
+    photo_id = row["photo_id"]
+    if photo_id is None:
+        print("")
+        return
+
+    dtype = str(row["dialog_type"] or "")
+    pid = int(photo_id)
+
+    from pathlib import Path
+
+    cache_dir = Path(".local/avatars")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cache_dir / f"{did}_{pid}.jpg"
+    if out_path.exists() and out_path.stat().st_size > 0:
+        print(str(out_path.as_posix()))
+        return
+
+    from telethon import TelegramClient
+    from telethon.tl.types import PeerChannel, PeerChat, PeerUser
+
+    async def _run() -> str:
+        client = TelegramClient(s.telegram_session_path, s.telegram_api_id, s.telegram_api_hash)
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            raise RuntimeError("TelegramClient не авторизован. Сначала выполните telegram-login или ingest с логином.")
+
+        if dtype == "User":
+            peer = PeerUser(did)
+        elif dtype == "Chat":
+            peer = PeerChat(did)
+        else:
+            # Channel / другие сущности Telethon — в большинстве случаев это канал.
+            peer = PeerChannel(did)
+
+        ent = await client.get_entity(peer)
+        saved = await client.download_profile_photo(ent, file=str(out_path))
+        await client.disconnect()
+        return str(saved or "")
+
+    saved_path = asyncio.run(_run())
+    if saved_path:
+        print(saved_path)
+    else:
+        print("")
+
+
+@app.command("dialog-preview-json")
+def dialog_preview_json_cmd(
+    dialog_id: int = typer.Argument(..., help="dialog_id из catalog-json."),
+    limit: int = typer.Option(20, "--limit", help="Сколько последних сообщений вернуть."),
+) -> None:
+    """Вернуть последние сообщения диалога из SQLite в JSON (для UI превью).
+
+    Кэширование делается на стороне UI; команда всегда отдаёт актуальное состояние локальной БД.
+    """
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    did = int(dialog_id)
+    lim = max(1, min(50, int(limit)))
+    meta = conn.execute(
+        "SELECT refreshed_at FROM tg_dialog_preview_meta WHERE dialog_id=?;",
+        (did,),
+    ).fetchone()
+    refreshed_at = meta["refreshed_at"] if meta is not None else None
+
+    rows = conn.execute(
+        """
+        SELECT message_id, date, sender_id, text
+        FROM messages
+        WHERE chat_id=?
+        ORDER BY message_id DESC
+        LIMIT ?;
+        """,
+        (did, lim),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        out.append(
+            {
+                "message_id": int(r["message_id"]),
+                "date": r["date"],
+                "sender_id": int(r["sender_id"]) if r["sender_id"] is not None else None,
+                "text": r["text"] or "",
+            }
+        )
+    # UI удобно: пусть порядок будет "снизу-вверх" (старые → новые)
+    out.reverse()
+    print(json.dumps({"dialog_id": did, "messages": out, "refreshed_at": refreshed_at, "source": "sqlite"}, ensure_ascii=False))
+
+
+@app.command("dialog-preview-refresh")
+def dialog_preview_refresh_cmd(
+    dialog_id: int = typer.Argument(..., help="dialog_id из catalog-json."),
+    limit: int = typer.Option(20, "--limit", help="Сколько последних сообщений подтянуть из Telegram."),
+) -> None:
+    """Подтянуть последние сообщения из Telegram, записать в SQLite и вернуть JSON для UI превью."""
+    s = get_settings()
+    if s.telegram_api_id is None or not s.telegram_api_hash:
+        raise typer.BadParameter("Для dialog-preview-refresh нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+
+    did = int(dialog_id)
+    lim = max(1, min(50, int(limit)))
+
+    from datetime import datetime, timezone
+
+    def _now_iso() -> str:
+        return datetime.now(tz=timezone.utc).isoformat()
+
+    def _json_default(o: Any) -> Any:
+        dt = getattr(o, "isoformat", None)
+        if callable(dt):
+            try:
+                return o.isoformat()
+            except Exception:
+                pass
+        to_dict = getattr(o, "to_dict", None)
+        if callable(to_dict):
+            try:
+                return to_dict()
+            except Exception:
+                pass
+        return str(o)
+
+    from telethon import TelegramClient
+
+    async def _run() -> list[dict[str, Any]]:
+        client = TelegramClient(s.telegram_session_path, s.telegram_api_id, s.telegram_api_hash)
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            raise RuntimeError("TelegramClient не авторизован. Сначала выполните telegram-login или ingest с логином.")
+
+        try:
+            ent = await client.get_entity(did)
+        except Exception as e:
+            await client.disconnect()
+            raise RuntimeError(f"Не удалось получить сущность диалога из Telegram (dialog_id={did}): {e}") from e
+        msgs = await client.get_messages(ent, limit=lim)
+        await client.disconnect()
+
+        out: list[dict[str, Any]] = []
+        for m in reversed(list(msgs)):
+            mid = int(getattr(m, "id", 0) or 0)
+            if not mid:
+                continue
+            date = getattr(m, "date", None)
+            date_s = date.isoformat() if date is not None else None
+            sender_id = getattr(m, "sender_id", None)
+            text = getattr(m, "message", None) or getattr(m, "text", None) or ""
+            try:
+                raw = m.to_dict()
+            except Exception:
+                raw = None
+            out.append(
+                {
+                    "chat_id": did,
+                    "message_id": mid,
+                    "date": date_s,
+                    "sender_id": int(sender_id) if sender_id is not None else None,
+                    "text": str(text or ""),
+                    "raw_json": json.dumps(raw, ensure_ascii=False, default=_json_default) if raw is not None else None,
+                }
+            )
+        return out
+
+    pulled = asyncio.run(_run())
+    # Upsert: messages хранит PK(chat_id, message_id), поэтому используем INSERT OR IGNORE (новые) и не трогаем старые.
+    for m in pulled:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO messages(
+                chat_id, message_id, date, sender_id, text,
+                reply_to_message_id, fwd_from_chat_id, fwd_from_message_id, raw_json
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                int(m["chat_id"]),
+                int(m["message_id"]),
+                m["date"],
+                m["sender_id"],
+                m["text"],
+                None,
+                None,
+                None,
+                m["raw_json"],
+            ),
+        )
+    refreshed_at = _now_iso()
+    conn.execute(
+        "INSERT INTO tg_dialog_preview_meta(dialog_id, refreshed_at) VALUES(?, ?) "
+        "ON CONFLICT(dialog_id) DO UPDATE SET refreshed_at=excluded.refreshed_at;",
+        (did, refreshed_at),
+    )
+    conn.commit()
+
+    # Возвращаем превью из SQLite (это и есть “признак, что это произошло в SQLite”).
+    rows = conn.execute(
+        """
+        SELECT message_id, date, sender_id, text
+        FROM messages
+        WHERE chat_id=?
+        ORDER BY message_id DESC
+        LIMIT ?;
+        """,
+        (did, lim),
+    ).fetchall()
+    out2: list[dict[str, Any]] = []
+    for r in rows:
+        out2.append(
+            {
+                "message_id": int(r["message_id"]),
+                "date": r["date"],
+                "sender_id": int(r["sender_id"]) if r["sender_id"] is not None else None,
+                "text": r["text"] or "",
+            }
+        )
+    out2.reverse()
+    print(json.dumps({"dialog_id": did, "messages": out2, "refreshed_at": refreshed_at, "source": "telegram"}, ensure_ascii=False))
+
+
+@app.command("ingest-flow")
+def ingest_flow_cmd(
+    name: str = typer.Argument(..., help="Имя потока."),
+    per_chat_limit_messages: int | None = typer.Option(None, help="Ограничить количество сообщений на чат (для отладки)."),
+    login: str = typer.Option("code", "--login", help="code или qr"),
+) -> None:
+    """Выгрузить сообщения только по диалогам, входящим в выбранный поток."""
+    s = get_settings()
+    if s.telegram_api_id is None or not s.telegram_api_hash:
+        raise typer.BadParameter("Для ingest-channel нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    row = conn.execute("SELECT flow_id FROM flows WHERE name=?", (name,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: {name}")
+    fid = int(row["flow_id"])
+    ids = [int(r["dialog_id"]) for r in conn.execute("SELECT dialog_id FROM flow_dialogs WHERE flow_id=?", (fid,))]
+    if not ids:
+        raise typer.BadParameter(f"В потоке '{name}' нет диалогов.")
+    stats = asyncio.run(
+        telegram_ingest(
+            conn=conn,
+            session_path=s.telegram_session_path,
+            api_id=s.telegram_api_id,
+            api_hash=s.telegram_api_hash,
+            limit_chats=None,
+            only_chat_ids=ids,
+            per_chat_limit_messages=per_chat_limit_messages,
+            batch_size=s.ingest_batch_size,
+            login_method=login,
+            force_sms=False,
+        )
+    )
+    console.print(
+        f"[green]OK[/green] Поток: {name}. Чатов обработано: {stats.chats_processed}, новых сообщений: {stats.messages_inserted}"
+    )
+
+# --- Deprecated aliases (временная совместимость) ---
+@app.command("channel-create", hidden=True)
+def channel_create_cmd(name: str = typer.Argument(...)) -> None:
+    console.print("[yellow]DEPRECATED[/yellow] Используйте: flow-create")
+    flow_create_cmd(name)
+
+@app.command("channel-add", hidden=True)
+def channel_add_cmd(name: str = typer.Argument(...), dialog_id: int = typer.Argument(...)) -> None:
+    console.print("[yellow]DEPRECATED[/yellow] Используйте: flow-add")
+    flow_add_cmd(name, dialog_id)
+
+@app.command("channel-remove", hidden=True)
+def channel_remove_cmd(name: str = typer.Argument(...), dialog_id: int = typer.Argument(...)) -> None:
+    console.print("[yellow]DEPRECATED[/yellow] Используйте: flow-remove")
+    flow_remove_cmd(name, dialog_id)
+
+@app.command("ingest-channel", hidden=True)
+def ingest_channel_cmd(name: str = typer.Argument(...), per_chat_limit_messages: int | None = typer.Option(None), login: str = typer.Option("code", "--login")) -> None:
+    console.print("[yellow]DEPRECATED[/yellow] Используйте: ingest-flow")
+    ingest_flow_cmd(name, per_chat_limit_messages=per_chat_limit_messages, login=login)
+
+
+@app.command("import-desktop")
+def import_desktop_cmd(
+    export_path: str = typer.Argument(..., help="Папка экспорта Telegram Desktop (JSON)."),
+    limit_chats: int | None = typer.Option(None, help="Сколько чатов импортировать (для отладки)."),
+    per_chat_limit_messages: int | None = typer.Option(None, help="Ограничить сообщений на чат (для отладки)."),
+) -> None:
+    """Импортировать экспорт Telegram Desktop (JSON) в локальную SQLite."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    stats = import_telegram_desktop_export(
+        conn=conn,
+        export_path=export_path,
+        limit_chats=limit_chats,
+        per_chat_limit_messages=per_chat_limit_messages,
+        batch_size=s.ingest_batch_size,
+    )
+    console.print(
+        f"[green]OK[/green] Импортировано чатов: {stats.chats_imported}, новых сообщений записано: {stats.messages_inserted}"
+    )
+
+
+@app.command("index")
+def index_cmd(
+    flow: str | None = typer.Option(None, "--flow", "--channel", help="Индексировать только один поток (ваша структура)."),
+    limit: int | None = typer.Option(None, help="Ограничить число сообщений для индексации (для отладки)."),
+) -> None:
+    """Проиндексировать новые сообщения в Qdrant.
+
+    В новой схеме коллекция = один channel (ваша структура).
+    """
+    s = get_settings()
+
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+
+    rows = conn.execute("SELECT flow_id, name FROM flows ORDER BY flow_id;").fetchall()
+    if not rows:
+        raise typer.BadParameter("Нет ни одного потока. Создайте поток и добавьте туда диалоги, затем запустите index.")
+
+    if flow:
+        rows = [r for r in rows if str(r["name"]) == flow]
+        if not rows:
+            raise typer.BadParameter(f"Поток не найден: {flow}")
+
+    total = 0
+    for r in rows:
+        fid = int(r["flow_id"])
+        name = str(r["name"])
+        coll = collection_for_flow(name)
+        try:
+            _ensure_qdrant_collection(flow_name=name, settings=s)
+        except Exception as e:
+            console.print(f"[yellow]WARN[/yellow] не удалось синхронизировать коллекцию Qdrant: {e}")
+        console.print(f"[cyan]Index[/cyan] поток='{name}' → collection={coll}")
+        n = index_messages(
+            conn=conn,
+            qdrant_url=s.qdrant_url,
+            qdrant_api_key=s.qdrant_api_key,
+            collection=coll,
+            flow_id=fid,
+            embeddings_base_url=s.resolved_embeddings_base_url(),
+            embeddings_api_key=s.resolved_embeddings_api_key(),
+            embeddings_model=s.embeddings_model,
+            embeddings_endpoint=s.embeddings_endpoint,
+            embeddings_api_key_header=s.embeddings_api_key_header,
+            embeddings_batch_size=s.embeddings_batch_size,
+            embeddings_normalize=s.embeddings_normalize,
+            upsert_batch_size=s.qdrant_upsert_batch_size,
+            limit=limit,
+        )
+        total += n
+        console.print(f"  indexed: {n}")
+
+    console.print(f"[green]OK[/green] Проиндексировано сообщений (в сумме): {total}")
+
+
+@app.command("retrieve")
+def retrieve_cmd(
+    query: str = typer.Argument(..., help="Поисковый запрос (семантический)."),
+    top_k: int | None = typer.Option(None, help="Сколько результатов вернуть."),
+    flow: str | None = typer.Option(None, "--flow", "--channel", help="Искать только в одном потоке (ваша структура)."),
+) -> None:
+    """Только retrieval: эмбеддинг запроса → поиск в Qdrant → печать top-k (без vLLM).
+
+    По умолчанию ищем по всем channel-коллекциям и мерджим top-k по score.
+    """
+    s = get_settings()
+    k = top_k or s.rag_top_k
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+
+    emb = EmbeddingServerClient(
+        base_url=s.resolved_embeddings_base_url(),
+        api_key=s.resolved_embeddings_api_key(),
+        endpoint=s.embeddings_endpoint,
+        api_key_header=s.embeddings_api_key_header,
+    )
+    qvec = emb.embed(
+        texts=[query],
+        model=s.embeddings_model,
+        batch_size=s.embeddings_batch_size,
+        normalize_embeddings=s.embeddings_normalize,
+    )[0]
+
+    from qdrant_client import QdrantClient
+
+    qc = QdrantClient(url=s.qdrant_url, api_key=s.qdrant_api_key)
+    q = QdrantFacade(client=qc)
+
+    flows = conn.execute("SELECT flow_id, name FROM flows ORDER BY flow_id;").fetchall()
+    if not flows:
+        raise typer.BadParameter("Нет ни одного потока. Сначала создайте поток и проиндексируйте его (index).")
+    if flow:
+        flows = [r for r in flows if str(r["name"]) == flow]
+        if not flows:
+            raise typer.BadParameter(f"Поток не найден: {flow}")
+
+    merged: dict[tuple[int, int], dict[str, Any]] = {}
+    # Важно: Qdrant не умеет искать по нескольким коллекциям одним запросом, поэтому делаем N запросов и мерджим.
+    for r in flows:
+        name = str(r["name"])
+        coll = collection_for_flow(name)
+        if not qc.collection_exists(coll):
+            continue
+        hits = q.search(collection=coll, vector=qvec, limit=k, with_payload=True)
+        for h in hits:
+            p = h.payload or {}
+            try:
+                key = (int(p.get("chat_id")), int(p.get("message_id")))
+            except Exception:
+                continue
+            score = float(getattr(h, "score", 0.0))
+            cur = merged.get(key)
+            if cur is None or score > float(cur.get("score", 0.0)):
+                merged[key] = {"score": score, "collection": coll, "payload": p}
+
+    best = sorted(merged.values(), key=lambda x: float(x["score"]), reverse=True)[:k]
+
+    table = Table(title="Результаты поиска (Qdrant)")
+    table.add_column("score", justify="right")
+    table.add_column("collection")
+    table.add_column("chat_id")
+    table.add_column("message_id")
+    table.add_column("date")
+    table.add_column("text", overflow="fold")
+    for row in best:
+        p = row["payload"] or {}
+        txt = (p.get("text") or "").replace("\n", " ").strip()
+        if len(txt) > 200:
+            txt = txt[:200] + "…"
+        table.add_row(
+            f"{float(row['score']):.4f}",
+            str(row["collection"]),
+            str(p.get("chat_id")),
+            str(p.get("message_id")),
+            str(p.get("date")),
+            txt,
+        )
+    console.print(table)
+
+
+@app.command("models")
+def models_cmd() -> None:
+    """Показать модели, которые vLLM отдаёт через /v1/models."""
+    s = get_settings()
+    llm = OpenAICompatClient(base_url=s.vllm_base_url, api_key=s.vllm_api_key)
+    data = llm.models()
+    table = Table(title="vLLM models (/v1/models)")
+    table.add_column("id")
+    table.add_column("owned_by")
+    for m in data:
+        table.add_row(str(m.get("id")), str(m.get("owned_by")))
+    console.print(table)
+
+
+@app.command("ask")
+def ask_cmd(
+    question: str = typer.Argument(..., help="Вопрос к вашей базе знаний."),
+    top_k: int | None = typer.Option(None, help="Сколько фрагментов контекста брать из Qdrant."),
+    flow: str | None = typer.Option(None, "--flow", "--channel", help="Брать контекст только из одного потока (ваша структура)."),
+) -> None:
+    """RAG-запрос: эмбеддинг вопроса → поиск в Qdrant → ответ через vLLM.
+
+    По умолчанию берём контекст из всех channel-коллекций и мерджим по score.
+    """
+    s = get_settings()
+
+    k = top_k or s.rag_top_k
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+
+    emb = EmbeddingServerClient(
+        base_url=s.resolved_embeddings_base_url(),
+        api_key=s.resolved_embeddings_api_key(),
+        endpoint=s.embeddings_endpoint,
+        api_key_header=s.embeddings_api_key_header,
+    )
+    qvec = emb.embed(
+        texts=[question],
+        model=s.embeddings_model,
+        batch_size=s.embeddings_batch_size,
+        normalize_embeddings=s.embeddings_normalize,
+    )[0]
+
+    from qdrant_client import QdrantClient
+
+    qc = QdrantClient(url=s.qdrant_url, api_key=s.qdrant_api_key)
+    q = QdrantFacade(client=qc)
+
+    flows = conn.execute("SELECT flow_id, name FROM flows ORDER BY flow_id;").fetchall()
+    if not flows:
+        raise typer.BadParameter("Нет ни одного потока. Сначала создайте поток и проиндексируйте его (index).")
+    if flow:
+        flows = [r for r in flows if str(r["name"]) == flow]
+        if not flows:
+            raise typer.BadParameter(f"Поток не найден: {flow}")
+
+    merged: dict[tuple[int, int], dict[str, Any]] = {}
+    for r in flows:
+        name = str(r["name"])
+        coll = collection_for_flow(name)
+        if not qc.collection_exists(coll):
+            continue
+        hits = q.search(collection=coll, vector=qvec, limit=k, with_payload=True)
+        for h in hits:
+            p = h.payload or {}
+            try:
+                key = (int(p.get("chat_id")), int(p.get("message_id")))
+            except Exception:
+                continue
+            score = float(getattr(h, "score", 0.0))
+            cur = merged.get(key)
+            if cur is None or score > float(cur.get("score", 0.0)):
+                merged[key] = {"score": score, "collection": coll, "payload": p}
+
+    best = sorted(merged.values(), key=lambda x: float(x["score"]), reverse=True)[:k]
+
+    contexts: list[str] = []
+    sources: list[dict[str, Any]] = []
+    for row in best:
+        p = row["payload"] or {}
+        text = (p.get("text") or "").strip()
+        if not text:
+            continue
+        meta = (
+            f"collection={row['collection']} "
+            f"chat_id={p.get('chat_id')} message_id={p.get('message_id')} date={p.get('date')}"
+        )
+        contexts.append(f"[{meta}]\n{text}")
+        sources.append(
+            {
+                "score": float(row["score"]),
+                "collection": row["collection"],
+                "chat_id": p.get("chat_id"),
+                "message_id": p.get("message_id"),
+                "date": p.get("date"),
+            }
+        )
+
+    context_block = "\n\n---\n\n".join(contexts[:k])
+
+    llm = OpenAICompatClient(base_url=s.vllm_base_url, api_key=s.vllm_api_key)
+    model = _resolve_vllm_chat_model(llm, s.vllm_chat_model)
+    answer = llm.chat_completions(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Ты помощник для анализа переписок Telegram. "
+                    "Отвечай кратко и по делу. "
+                    "Используй ТОЛЬКО предоставленный контекст. "
+                    "Если в контексте нет ответа — так и скажи."
+                ),
+            },
+            {"role": "user", "content": f"Вопрос:\n{question}\n\nКонтекст:\n{context_block}"},
+        ],
+        temperature=0.1,
+        max_tokens=900,
+    )
+
+    console.print("\n[bold]Ответ[/bold]\n")
+    console.print(answer)
+
+    if sources:
+        table = Table(title="Источники (top-k из Qdrant)")
+        table.add_column("score", justify="right")
+        table.add_column("collection")
+        table.add_column("chat_id")
+        table.add_column("message_id")
+        table.add_column("date")
+        for srow in sources[:k]:
+            table.add_row(
+                f"{srow['score']:.4f}",
+                str(srow["collection"]),
+                str(srow["chat_id"]),
+                str(srow["message_id"]),
+                str(srow["date"]),
+            )
+        console.print()
+        console.print(table)
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()
+

@@ -1,0 +1,68 @@
+{
+  "": {
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/master.swiftdeps"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/AvatarStore.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/AvatarStore.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/AvatarStore.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/AvatarStore~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/AvatarStore.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/AvatarStore.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/CommandRunner.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/CommandRunner.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/CommandRunner.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/CommandRunner~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/CommandRunner.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/CommandRunner.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/ContentView.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/ContentView.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/ContentView.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/ContentView~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/ContentView.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/ContentView.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/DialogPreviewStore.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/DialogPreviewStore.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/DialogPreviewStore.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/DialogPreviewStore~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/DialogPreviewStore.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/DialogPreviewStore.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/EnvFile.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/EnvFile.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/EnvFile.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/EnvFile~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/EnvFile.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/EnvFile.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/PreviewPopoverManager.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/PreviewPopoverManager.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/PreviewPopoverManager.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/PreviewPopoverManager~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/PreviewPopoverManager.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/PreviewPopoverManager.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/QRView.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/QRView.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/QRView.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/QRView~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/QRView.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/QRView.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/RightClickCatcher.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/RightClickCatcher.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/RightClickCatcher.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/RightClickCatcher~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/RightClickCatcher.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/RightClickCatcher.dia"
+  },
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/TgMagicianUIApp.swift": {
+    "dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/TgMagicianUIApp.d",
+    "object": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/TgMagicianUIApp.swift.o",
+    "swiftmodule": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/TgMagicianUIApp~partial.swiftmodule",
+    "swift-dependencies": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/TgMagicianUIApp.swiftdeps",
+    "diagnostics": "/Users/alexeymatveev/Projects/tg-magician/macos-ui/.build/arm64-apple-macosx/debug/TgMagicianUI.build/TgMagicianUIApp.dia"
+  }
+}

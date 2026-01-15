@@ -1,0 +1,9 @@
+version: "Apple Swift version 5.10 (swiftlang-5.10.0.13 clang-1500.3.9.4)"
+options: "9e77c7e832e61616f328dd8057aecd4f"
+build_time: [1768315825, 35727000]
+inputs:
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/CommandRunner.swift": [1768315790, 464700443]
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/ContentView.swift": [1768315820, 701612788]
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/EnvFile.swift": [1768315661, 767743567]
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/QRView.swift": [1768315673, 226553190]
+  "/Users/alexeymatveev/Projects/tg-magician/macos-ui/Sources/TgMagicianUIApp.swift": [1768315632, 821382264]
