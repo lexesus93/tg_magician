@@ -53,6 +53,7 @@ class Settings:
     embeddings_normalize: bool = False
 
     ingest_batch_size: int = 500
+    ingest_per_chat_limit_messages: int | None = None
     qdrant_upsert_batch_size: int = 256
     rag_top_k: int = 20
 
@@ -96,6 +97,7 @@ def get_settings() -> Settings:
         embeddings_batch_size=int(_env_int("EMBEDDINGS_BATCH_SIZE", 32) or 32),
         embeddings_normalize=_env_bool("EMBEDDINGS_NORMALIZE", False),
         ingest_batch_size=int(_env_int("INGEST_BATCH_SIZE", 500) or 500),
+        ingest_per_chat_limit_messages=_env_int("INGEST_PER_CHAT_LIMIT_MESSAGES"),
         qdrant_upsert_batch_size=int(_env_int("QDRANT_UPSERT_BATCH_SIZE", 256) or 256),
         rag_top_k=int(_env_int("RAG_TOP_K", 20) or 20),
     )

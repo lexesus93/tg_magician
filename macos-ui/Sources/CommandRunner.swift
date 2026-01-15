@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @MainActor
 final class CommandRunner: ObservableObject {
@@ -7,6 +8,8 @@ final class CommandRunner: ObservableObject {
     @Published var lastExitCode: Int32?
     @Published var lastError: String?
     @Published var lastQRURL: String?
+    @Published var isPaused: Bool = false
+    @Published var currentCommand: String?
 
     // Прогресс (машиночитаемый) — приходит из Python строками вида:
     // @@progress {"kind":"stage","stage":"dialogs","status":"start","msg":"..."}
@@ -28,9 +31,12 @@ final class CommandRunner: ObservableObject {
         progressMessage = nil
         progressDone = nil
         progressTotal = nil
+        isPaused = false
+        currentCommand = nil
     }
 
     func stop() {
+        isPaused = false
         process?.terminate()
     }
 
@@ -44,6 +50,8 @@ final class CommandRunner: ObservableObject {
         progressMessage = nil
         progressDone = nil
         progressTotal = nil
+        isPaused = false
+        currentCommand = shellCommand
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -90,7 +98,7 @@ final class CommandRunner: ObservableObject {
             }
         }
 
-        stdoutTask = Task {
+        stdoutTask = Task.detached { [outPipe] in
             do {
                 for try await chunk in outPipe.fileHandleForReading.bytes.lines {
                     await MainActor.run {
@@ -103,7 +111,7 @@ final class CommandRunner: ObservableObject {
                 await MainActor.run { append("[stdout] read error: \(error)\n") }
             }
         }
-        stderrTask = Task {
+        stderrTask = Task.detached { [errPipe] in
             do {
                 for try await chunk in errPipe.fileHandleForReading.bytes.lines {
                     await MainActor.run {
@@ -126,12 +134,26 @@ final class CommandRunner: ObservableObject {
         }
 
         process = p
-        Task {
-            p.waitUntilExit()
-            await MainActor.run {
-                self.lastExitCode = p.terminationStatus
+        p.terminationHandler = { proc in
+            Task { @MainActor in
+                self.lastExitCode = proc.terminationStatus
                 self.isRunning = false
+                self.isPaused = false
             }
+        }
+    }
+
+    func pause() {
+        guard let proc = process, proc.isRunning else { return }
+        if kill(proc.processIdentifier, SIGSTOP) == 0 {
+            isPaused = true
+        }
+    }
+
+    func resume() {
+        guard let proc = process, proc.isRunning else { return }
+        if kill(proc.processIdentifier, SIGCONT) == 0 {
+            isPaused = false
         }
     }
 }

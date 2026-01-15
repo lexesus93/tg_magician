@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _ensure_parent_dir(path: str) -> None:
@@ -23,6 +24,65 @@ def connect(sqlite_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
+
+
+def _json_default(o: Any) -> Any:
+    if isinstance(o, datetime):
+        return o.isoformat()
+    if hasattr(o, "isoformat") and callable(getattr(o, "isoformat")):
+        try:
+            return o.isoformat()
+        except Exception:
+            pass
+    to_dict = getattr(o, "to_dict", None)
+    if callable(to_dict):
+        try:
+            return to_dict()
+        except Exception:
+            pass
+    return str(o)
+
+
+def cleanup_broken_raw_json(
+    conn: sqlite3.Connection,
+    *,
+    log: Callable[[str], None] | None = None,
+    limit: int | None = None,
+) -> int:
+    def _log(msg: str) -> None:
+        if log is not None:
+            log(msg)
+
+    sql = (
+        "SELECT chat_id, message_id, raw_json FROM messages "
+        "WHERE raw_json IS NOT NULL AND raw_json LIKE '%datetime.%'"
+    )
+    params: tuple[Any, ...] = ()
+    if limit is not None:
+        sql += " LIMIT ?"
+        params = (int(limit),)
+
+    bad = 0
+    for r in conn.execute(sql, params):
+        raw = r["raw_json"]
+        if raw is None:
+            continue
+        try:
+            json.loads(raw)
+            continue
+        except Exception as e:
+            bad += 1
+            _log(
+                "[db] bad raw_json: chat_id=%s message_id=%s err=%s"
+                % (r["chat_id"], r["message_id"], e)
+            )
+            conn.execute(
+                "UPDATE messages SET raw_json=NULL WHERE chat_id=? AND message_id=?;",
+                (int(r["chat_id"]), int(r["message_id"])),
+            )
+    if bad:
+        conn.commit()
+    return bad
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -225,6 +285,71 @@ def init_db(conn: sqlite3.Connection) -> None:
         """
     )
 
+    # KB pipeline: чанки, саммари, факты и Q/A
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_chunks (
+            chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            flow_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            start_message_id INTEGER NOT NULL,
+            end_message_id INTEGER NOT NULL,
+            message_count INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            created_at TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_summaries (
+            summary_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            flow_id INTEGER NOT NULL,
+            chunk_id INTEGER NOT NULL,
+            summary TEXT NOT NULL,
+            created_at TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_facts (
+            fact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            flow_id INTEGER NOT NULL,
+            chunk_id INTEGER NOT NULL,
+            fact_text TEXT NOT NULL,
+            fact_type TEXT,
+            entities_json TEXT,
+            source_message_ids_json TEXT,
+            created_at TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_qa (
+            qa_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            flow_id INTEGER NOT NULL,
+            chunk_id INTEGER NOT NULL,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            source_message_ids_json TEXT,
+            created_at TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_flow_cursors (
+            flow_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            last_message_id INTEGER NOT NULL,
+            updated_at TEXT,
+            PRIMARY KEY(flow_id, chat_id)
+        );
+        """
+    )
+
     # Метаданные для превью-обновлений (последняя докачка из Telegram → SQLite)
     conn.execute(
         """
@@ -264,6 +389,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             )
         conn.execute("UPDATE meta SET value=? WHERE key='schema_version';", ("6",))
         current = 6
+    if current < 7:
+        conn.execute("UPDATE meta SET value=? WHERE key='schema_version';", ("7",))
+        current = 7
 
     conn.commit()
 
@@ -346,10 +474,29 @@ class MessageRow:
     raw_json: dict[str, Any] | None
 
 
-def insert_messages(conn: sqlite3.Connection, rows: Iterable[MessageRow]) -> int:
+def insert_messages(
+    conn: sqlite3.Connection,
+    rows: Iterable[MessageRow],
+    *,
+    log: Callable[[str], None] | None = None,
+) -> int:
+    def _log(msg: str) -> None:
+        if log is not None:
+            log(msg)
+
     cur = conn.cursor()
     n = 0
     for r in rows:
+        raw_json = None
+        if r.raw_json is not None:
+            try:
+                raw_json = json.dumps(r.raw_json, ensure_ascii=False, default=_json_default)
+            except Exception as e:
+                _log(
+                    "[db] raw_json serialize error: chat_id=%s message_id=%s err=%s"
+                    % (r.chat_id, r.message_id, e)
+                )
+                raw_json = None
         cur.execute(
             """
             INSERT OR IGNORE INTO messages(
@@ -366,7 +513,7 @@ def insert_messages(conn: sqlite3.Connection, rows: Iterable[MessageRow]) -> int
                 r.reply_to_message_id,
                 r.fwd_from_chat_id,
                 r.fwd_from_message_id,
-                json.dumps(r.raw_json, ensure_ascii=False) if r.raw_json is not None else None,
+                raw_json,
             ),
         )
         n += cur.rowcount

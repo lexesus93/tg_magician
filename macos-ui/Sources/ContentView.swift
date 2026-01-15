@@ -49,6 +49,8 @@ struct ContentView: View {
     @AppStorage("selectedFlowId") private var selectedFlowIdStorage: Int = 0
     @State private var pendingCatalogReloadAfterCommand: Bool = false
     @State private var pendingSelectFlowNameAfterReload: String?
+    @State private var pendingKbReportReloadAfterCommand: Bool = false
+    @State private var pendingKbReportFlowNameAfterReload: String?
 
     @State private var isFlowEditorPresented: Bool = false
     @State private var flowEditorMode: FlowEditorMode = .create
@@ -56,8 +58,16 @@ struct ContentView: View {
     @State private var flowEditorFlowId: Int = 0
     @State private var flowEditorPipelineKey: String = ""
     @State private var flowEditorOriginalPipelineKey: String = ""
+    @State private var flowEditorTab: FlowEditorTab = .settings
+    @State private var flowEditorCompactDialogs: Bool = true
     @State private var hoveredFlowEditorDialogId: Int? = nil
     @State private var previewDialogId: Int? = nil
+    @State private var kbReport: (chunks: Int, summaries: Int, facts: Int, qa: Int)?
+    @State private var kbReportError: String?
+    @State private var isResetKbCursorConfirmPresented: Bool = false
+    @State private var resetKbCursorFlowName: String?
+    @State private var isResetIngestCursorConfirmPresented: Bool = false
+    @State private var resetIngestCursorFlowName: String?
 
     @State private var isDeleteFlowConfirmPresented: Bool = false
     @State private var deleteFlowId: Int = 0
@@ -70,6 +80,7 @@ struct ContentView: View {
     @State private var llmConn: ConnState = .idle
     @State private var qdrantConn: ConnState = .idle
     @State private var embeddingsConn: ConnState = .idle
+    @State private var flowLogLinesCount: Int = 30
 
     var body: some View {
         VStack(spacing: 0) {
@@ -116,12 +127,26 @@ struct ContentView: View {
                 pendingCatalogReloadAfterCommand = false
                 loadCatalog()
             }
+            if !running, pendingKbReportReloadAfterCommand {
+                pendingKbReportReloadAfterCommand = false
+                if let name = pendingKbReportFlowNameAfterReload {
+                    pendingKbReportFlowNameAfterReload = nil
+                    loadKbReport(flowName: name)
+                }
+            }
         }
     }
 
     private enum FlowEditorMode: Equatable {
         case create
         case edit(flowId: Int)
+    }
+
+    private enum FlowEditorTab: String, CaseIterable, Identifiable {
+        case settings = "Настройки"
+        case pipeline = "Пайплайн"
+
+        var id: String { rawValue }
     }
 
     private var topBar: some View {
@@ -163,7 +188,7 @@ struct ContentView: View {
         guard runner.progressStage != nil || runner.progressMessage != nil else { return nil }
         var parts: [String] = []
         if let stage = runner.progressStage, !stage.isEmpty {
-            parts.append("Sync: \(stage)")
+            parts.append("Progress: \(stage)")
         }
         if let done = runner.progressDone {
             if let total = runner.progressTotal {
@@ -176,6 +201,11 @@ struct ContentView: View {
             parts.append("— \(msg)")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private var isIngestFlowRunning: Bool {
+        guard runner.isRunning else { return false }
+        return runner.currentCommand?.contains("ingest-flow") == true
     }
 
     @ViewBuilder
@@ -427,6 +457,7 @@ struct ContentView: View {
                             flowEditorDraftName = ""
                             flowEditorPipelineKey = ""
                             flowEditorOriginalPipelineKey = ""
+                            flowEditorTab = .settings
                             isFlowEditorPresented = true
                         } label: {
                             Image(systemName: "plus")
@@ -625,7 +656,7 @@ struct ContentView: View {
         }
         let cwd = URL(fileURLWithPath: projectPath, isDirectory: true)
         // Запускаем в интерактивном шелле, активируем venv.
-        let shell = "cd \"\(escapePath(projectPath))\" && source \"\(escapePath(venvActivatePath))\" && \(cmd)"
+        let shell = "cd \"\(escapePath(projectPath))\" && source \"\(escapePath(venvActivatePath))\" && PYTHONUNBUFFERED=1 \(cmd)"
         runner.run(shellCommand: shell, cwd: cwd)
     }
 
@@ -697,6 +728,61 @@ struct ContentView: View {
             await MainActor.run {
                 self.catalogRawJSON = json
                 self.parseCatalogJSON()
+            }
+        }
+    }
+
+    private func loadKbReport(flowName: String) {
+        kbReportError = nil
+        kbReport = nil
+        guard !projectPath.isEmpty else {
+            kbReportError = "Укажите Project path в Settings."
+            return
+        }
+        guard !venvActivatePath.isEmpty else {
+            kbReportError = "Укажите путь к .venv/bin/activate в Settings."
+            return
+        }
+
+        let cwd = URL(fileURLWithPath: projectPath, isDirectory: true)
+        let shell = "cd \"\(escapePath(projectPath))\" && source \"\(escapePath(venvActivatePath))\" && python -m tg_magician kb-report-json --flow \"\(escape(flowName))\""
+
+        Task.detached(priority: .userInitiated) { [shell, cwd] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            p.arguments = ["-lc", shell]
+            p.currentDirectoryURL = cwd
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            p.standardOutput = outPipe
+            p.standardError = errPipe
+
+            do {
+                try p.run()
+            } catch {
+                await MainActor.run { self.kbReportError = "Не удалось запустить kb-report-json: \(error)" }
+                return
+            }
+
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+
+            if p.terminationStatus != 0 {
+                let es = String(data: errData, encoding: .utf8) ?? ""
+                await MainActor.run { self.kbReportError = "kb-report-json exit=\(p.terminationStatus). \(es)" }
+                return
+            }
+
+            let json = String(data: outData, encoding: .utf8) ?? ""
+            struct Report: Decodable { let chunks: Int; let summaries: Int; let facts: Int; let qa: Int }
+            guard let data = json.data(using: .utf8) else { return }
+            do {
+                let r = try JSONDecoder().decode(Report.self, from: data)
+                await MainActor.run { self.kbReport = (chunks: r.chunks, summaries: r.summaries, facts: r.facts, qa: r.qa) }
+            } catch {
+                await MainActor.run { self.kbReportError = "Не удалось распарсить kb-report-json: \(error)" }
             }
         }
     }
@@ -901,7 +987,9 @@ struct ContentView: View {
         flowEditorDraftName = f.name
         flowEditorPipelineKey = f.pipelineKey
         flowEditorOriginalPipelineKey = f.pipelineKey
+        flowEditorTab = .settings
         isFlowEditorPresented = true
+        loadKbReport(flowName: f.name)
     }
 
     private var flowEditorSheet: some View {
@@ -920,137 +1008,328 @@ struct ContentView: View {
         }()
 
         return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(isEdit ? "Поток" : "Новый поток")
-                        .font(.headline)
-                    Spacer()
-                    if isEdit {
-                        Text("flow_id=\(flowEditorFlowId)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Название")
-                            .frame(width: 80, alignment: .leading)
-                        TextField("Например: Work / Family / Project X", text: $flowEditorDraftName)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                }
-
-                GroupBox("Добавляем") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .top, spacing: 10) {
-                            Text("Pipeline")
-                                .frame(width: 80, alignment: .leading)
-                            Picker("", selection: $flowEditorPipelineKey) {
-                                Text("Не определено").tag("")
-                                ForEach(pipelines, id: \.key) { p in
-                                    Text(p.title).tag(p.key)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .frame(maxWidth: 280, alignment: .leading)
-                            .disabled(pipelines.isEmpty)
-                            Spacer()
-                        }
-                        if let desc = pipelines.first(where: { $0.key == flowEditorPipelineKey })?.description,
-                           !flowEditorPipelineKey.isEmpty {
-                            Text(desc)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-
-                        HStack(spacing: 10) {
-                            Text("Коллекция")
-                                .frame(width: 80, alignment: .leading)
-                            Text(collectionName ?? "—")
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundColor(collectionName == nil ? .secondary : .primary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("Collection Dashboard") {
-                                if let c = collectionName {
-                                    openQdrantDashboard(collection: c)
-                                }
-                            }
-                            .disabled(collectionName == nil || qdrantDashboardURL(collection: collectionName ?? "") == nil)
-                        }
-                        if !collectionHint.isEmpty {
-                            Text(collectionHint)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(8)
+            HStack {
+                Text(isEdit ? "Поток" : "Новый поток")
+                    .font(.headline)
+                Spacer()
+                if isEdit {
+                    Text("flow_id=\(flowEditorFlowId)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 16)
-            .padding(.bottom, 10)
+            .padding(.bottom, 8)
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Добавленные диалоги из Telegram")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Text("Всего: \(listDialogs.count)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
-                if !isEdit {
-                    Text("Сначала создайте поток, затем добавляйте диалоги через правую панель (Folders Dialogs).")
-                        .foregroundColor(.secondary)
-                        .font(.caption)
-                        .padding(.vertical, 6)
-                }
-
-                List {
-                    ForEach(listDialogs, id: \.id) { d in
-                        HStack(spacing: 10) {
-                            dialogRow(d)
-                            Spacer()
-                            Button {
-                                let fid = flowEditorFlowId
-                                guard fid != 0 else { return }
-                                runPython("python -m tg_magician flow-dialog-remove-id \(fid) \(d.id)")
-                                pendingCatalogReloadAfterCommand = true
-                                // Оптимистично обновим локальный state, чтобы UI не дёргался.
-                        if let idx = flows.firstIndex(where: { $0.id == fid }) {
-                                    let cur = flows[idx]
-                            flows[idx] = (
-                                id: cur.id,
-                                name: cur.name,
-                                dialogIds: cur.dialogIds.filter { $0 != d.id },
-                                pipelineKey: cur.pipelineKey,
-                                pipelineTitle: cur.pipelineTitle,
-                                collection: cur.collection
-                            )
-                                }
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .help("Удалить из потока")
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                            .disabled(!isEdit)
-                            .opacity(hoveredFlowEditorDialogId == d.id ? 1.0 : 0.0)
-                        }
-                        .onHover { inside in
-                            hoveredFlowEditorDialogId = inside ? d.id : nil
-                        }
+            HStack {
+                Picker("", selection: $flowEditorTab) {
+                    ForEach(FlowEditorTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
                 }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 360)
+                Spacer()
             }
-            .padding([.horizontal, .bottom], 16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            ScrollView {
+                if flowEditorTab == .settings {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Название")
+                                    .frame(width: 80, alignment: .leading)
+                                TextField("Например: Work / Family / Project X", text: $flowEditorDraftName)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                        }
+
+                        GroupBox {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text("Pipeline")
+                                        .frame(width: 80, alignment: .leading)
+                                    Picker("", selection: $flowEditorPipelineKey) {
+                                        Text("Не определено").tag("")
+                                        ForEach(pipelines, id: \.key) { p in
+                                            Text(p.title).tag(p.key)
+                                        }
+                                    }
+                                    .pickerStyle(.menu)
+                                    .frame(maxWidth: 280, alignment: .leading)
+                                    .disabled(pipelines.isEmpty)
+                                    Spacer()
+                                }
+                                if let desc = pipelines.first(where: { $0.key == flowEditorPipelineKey })?.description,
+                                   !flowEditorPipelineKey.isEmpty {
+                                    Text(desc)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+
+                                HStack(spacing: 10) {
+                                    Text("Коллекция")
+                                        .frame(width: 80, alignment: .leading)
+                                    Text(collectionName ?? "—")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundColor(collectionName == nil ? .secondary : .primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Button("Collection Dashboard") {
+                                        if let c = collectionName {
+                                            openQdrantDashboard(collection: c)
+                                        }
+                                    }
+                                    .disabled(collectionName == nil || qdrantDashboardURL(collection: collectionName ?? "") == nil)
+                                }
+                                if !collectionHint.isEmpty {
+                                    Text(collectionHint)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(8)
+                        }
+
+                        GroupBox {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Добавленные диалоги из Telegram")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Toggle("Компактно", isOn: $flowEditorCompactDialogs)
+                                        .toggleStyle(.checkbox)
+                                        .controlSize(.small)
+                                    Text("Всего: \(listDialogs.count)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+
+                                if !isEdit {
+                                    Text("Сначала создайте поток, затем добавляйте диалоги через правую панель (Folders Dialogs).")
+                                        .foregroundColor(.secondary)
+                                        .font(.caption)
+                                        .padding(.vertical, 6)
+                                }
+
+                                if listDialogs.isEmpty {
+                                    Text("— пусто —")
+                                        .foregroundColor(.secondary)
+                                        .font(.caption)
+                                        .padding(.vertical, 6)
+                                } else {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        ForEach(listDialogs, id: \.id) { d in
+                                            HStack(spacing: 10) {
+                                                if flowEditorCompactDialogs {
+                                                    HStack(spacing: 8) {
+                                                        avatarView(dialogId: d.id, photoId: d.photoId, size: 16)
+                                                        VStack(alignment: .leading, spacing: 2) {
+                                                            Text(d.title + ((d.username?.isEmpty == false) ? " @\(d.username!)" : ""))
+                                                                .font(.caption)
+                                                                .lineLimit(1)
+                                                                .truncationMode(.tail)
+                                                            Text("[\(d.type)]  msgs=\(d.messageCount)  id=\(d.id)")
+                                                                .font(.system(.caption2, design: .monospaced))
+                                                                .foregroundColor(.secondary)
+                                                                .lineLimit(1)
+                                                                .truncationMode(.tail)
+                                                        }
+                                                    }
+                                                } else {
+                                                    dialogRow(d)
+                                                }
+                                                Spacer()
+                                                Button {
+                                                    let fid = flowEditorFlowId
+                                                    guard fid != 0 else { return }
+                                                    runPython("python -m tg_magician flow-dialog-remove-id \(fid) \(d.id)")
+                                                    pendingCatalogReloadAfterCommand = true
+                                                    // Оптимистично обновим локальный state, чтобы UI не дёргался.
+                                                    if let idx = flows.firstIndex(where: { $0.id == fid }) {
+                                                        let cur = flows[idx]
+                                                        flows[idx] = (
+                                                            id: cur.id,
+                                                            name: cur.name,
+                                                            dialogIds: cur.dialogIds.filter { $0 != d.id },
+                                                            pipelineKey: cur.pipelineKey,
+                                                            pipelineTitle: cur.pipelineTitle,
+                                                            collection: cur.collection
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                }
+                                                .help("Удалить из потока")
+                                                .buttonStyle(.borderless)
+                                                .controlSize(.small)
+                                                .disabled(!isEdit)
+                                                .opacity(hoveredFlowEditorDialogId == d.id ? 1.0 : 0.0)
+                                            }
+                                            .onHover { inside in
+                                                hoveredFlowEditorDialogId = inside ? d.id : nil
+                                            }
+                                            if d.id != listDialogs.last?.id {
+                                                Divider()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(8)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        GroupBox("Действия") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Button("Построить базу знаний") {
+                                        guard let name = currentFlow?.name else { return }
+                                        pendingCatalogReloadAfterCommand = true
+                                        pendingKbReportReloadAfterCommand = true
+                                        pendingKbReportFlowNameAfterReload = name
+                                        runPython("python -m tg_magician kb-build --flow \"\(escape(name))\"")
+                                    }
+                                    .disabled(flowEditorPipelineKey != "kb_split")
+                                    Button("Сбросить курсор") {
+                                        guard let name = currentFlow?.name else { return }
+                                        resetKbCursorFlowName = name
+                                        isResetKbCursorConfirmPresented = true
+                                    }
+                                    Button("Ingest flow") {
+                                        guard let name = currentFlow?.name else { return }
+                                        runPython("python -m tg_magician ingest-flow \"\(escape(name))\"")
+                                    }
+                                    Button("Сбросить ingest-курсор") {
+                                        guard let name = currentFlow?.name else { return }
+                                        resetIngestCursorFlowName = name
+                                        isResetIngestCursorConfirmPresented = true
+                                    }
+                                    Button("Index flow") {
+                                        guard let name = currentFlow?.name else { return }
+                                        runPython("python -m tg_magician index --flow \"\(escape(name))\"")
+                                    }
+                                    Spacer()
+                                }
+                                .disabled(!isEdit || runner.isRunning)
+                                if isIngestFlowRunning {
+                                    HStack(spacing: 10) {
+                                        Button(runner.isPaused ? "Возобновить" : "Пауза") {
+                                            if runner.isPaused {
+                                                runner.resume()
+                                            } else {
+                                                runner.pause()
+                                            }
+                                        }
+                                        Button("Стоп") {
+                                            runner.stop()
+                                        }
+                                        Text(runner.isPaused ? "Статус: пауза" : "Статус: работа")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                    }
+                                }
+                                if flowEditorPipelineKey != "kb_split" {
+                                    Text("Для KB build выберите pipeline «Раздел базы знаний».")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+
+                                HStack(spacing: 10) {
+                                    Text("Прогресс:")
+                                        .frame(width: 80, alignment: .leading)
+                                    if runner.isRunning {
+                                        Text(progressSummary ?? "Работаю…")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    } else if let code = runner.lastExitCode {
+                                        Text("Завершено, exit=\(code)")
+                                            .font(.caption)
+                                            .foregroundColor(code == 0 ? .secondary : .red)
+                                    } else {
+                                        Text("—")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Открыть Output") {
+                                        selectedTab = .output
+                                    }
+                                    .controlSize(.small)
+                                    Button("Copy logs") {
+                                        copyLastLinesToClipboard(lines: flowLogLinesCount)
+                                    }
+                                    .controlSize(.small)
+                                    Button("Clear logs") {
+                                        runner.clear()
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(8)
+                        }
+
+                        GroupBox("Логи") {
+                            HStack {
+                                Stepper("Строк: \(flowLogLinesCount)", value: $flowLogLinesCount, in: 10...300, step: 10)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.top, 8)
+                            ScrollView {
+                                Text(lastLines(text: runner.output, n: flowLogLinesCount))
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                            }
+                            .frame(height: 160)
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
+                        }
+
+                        GroupBox("Миниотчёт") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Button("Обновить отчёт") {
+                                        guard let name = currentFlow?.name else { return }
+                                        loadKbReport(flowName: name)
+                                    }
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Spacer()
+                                }
+                                if let err = kbReportError {
+                                    Text(err).foregroundColor(.red)
+                                } else if let r = kbReport {
+                                    Text("chunks=\(r.chunks)  summaries=\(r.summaries)  facts=\(r.facts)  qa=\(r.qa)")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    Text("Нет данных — нажмите «Обновить отчёт».")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(8)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+            }
 
             Divider()
 
@@ -1060,7 +1339,7 @@ struct ContentView: View {
                 Button(isEdit ? "Сохранить" : "Создать") {
                     let name = flowEditorDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !name.isEmpty else { return }
-                        let selectedPipeline = flowEditorPipelineKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let selectedPipeline = flowEditorPipelineKey.trimmingCharacters(in: .whitespacesAndNewlines)
                     if isEdit {
                         let fid = flowEditorFlowId
                         guard fid != 0 else { return }
@@ -1096,6 +1375,28 @@ struct ContentView: View {
             .padding(16)
         }
         .frame(width: 760, height: 640)
+        .alert("Сбросить курсор?", isPresented: $isResetKbCursorConfirmPresented) {
+            Button("Сбросить", role: .destructive) {
+                guard let name = resetKbCursorFlowName else { return }
+                runPython("python -m tg_magician kb-reset-cursor --flow \"\(escape(name))\"")
+            }
+            Button("Отмена", role: .cancel) {
+                resetKbCursorFlowName = nil
+            }
+        } message: {
+            Text("Курсор KB будет сброшен. При следующем запуске обработка пойдёт с начала.")
+        }
+        .alert("Сбросить ingest-курсор?", isPresented: $isResetIngestCursorConfirmPresented) {
+            Button("Сбросить", role: .destructive) {
+                guard let name = resetIngestCursorFlowName else { return }
+                runPython("python -m tg_magician ingest-reset-cursor --flow \"\(escape(name))\"")
+            }
+            Button("Отмена", role: .cancel) {
+                resetIngestCursorFlowName = nil
+            }
+        } message: {
+            Text("Ingest-курсор будет сброшен. При следующем запуске ingest пойдёт с начала.")
+        }
     }
 
     private func avatarView(dialogId: Int, photoId: Int?, size: CGFloat) -> some View {
@@ -1571,6 +1872,13 @@ struct ContentView: View {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(runner.output, forType: .string)
+    }
+
+    private func copyLastLinesToClipboard(lines: Int) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let text = lastLines(text: runner.output, n: lines)
+        pb.setString(text, forType: .string)
     }
 
     private func copyErrorContextToClipboard(contextLines: Int = 30) {

@@ -11,9 +11,10 @@ from rich.console import Console
 from rich.table import Table
 
 from .config import get_settings
-from .db import connect, init_db
+from .db import cleanup_broken_raw_json, connect, init_db
 from .embeddings import EmbeddingServerClient
 from .index_qdrant import index_messages
+from .kb_pipeline import run_kb_pipeline
 from .openai_compat import OpenAICompatClient
 from .pipelines import DEFAULT_PIPELINE_KEY, get_pipeline
 from .qdrant import QdrantFacade, collection_for_flow
@@ -121,6 +122,16 @@ def ingest_cmd(
         raise typer.BadParameter("Для ingest через Telegram API нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
     conn = connect(s.sqlite_path)
     init_db(conn)
+    per_chat_limit = (
+        per_chat_limit_messages if per_chat_limit_messages is not None else s.ingest_per_chat_limit_messages
+    )
+    auto_cycle = per_chat_limit is not None
+    console.print(f"[cyan]Ingest[/cyan] per_chat_limit_messages={per_chat_limit} auto_cycle={auto_cycle}")
+    cleaned = cleanup_broken_raw_json(conn, log=lambda msg: print(msg, flush=True))
+    if cleaned:
+        console.print(f"[yellow]WARN[/yellow] raw_json очищено: {cleaned}")
+    def emit(payload: dict[str, Any]) -> None:
+        print("@@progress " + json.dumps(payload, ensure_ascii=False), flush=True)
 
     stats = asyncio.run(
         telegram_ingest(
@@ -130,10 +141,13 @@ def ingest_cmd(
             api_hash=s.telegram_api_hash,
             limit_chats=limit_chats,
             only_chat_ids=None,
-            per_chat_limit_messages=per_chat_limit_messages,
+            per_chat_limit_messages=per_chat_limit,
             batch_size=s.ingest_batch_size,
             login_method=login,
             force_sms=force_sms,
+            log=lambda msg: print(msg, flush=True),
+            progress=emit,
+            auto_cycle=auto_cycle,
         )
     )
     console.print(
@@ -392,6 +406,139 @@ def flow_delete_id_cmd(
             qc.delete_collection(collection_name=coll)
     except Exception as e:
         console.print(f"[yellow]WARN[/yellow] не удалось удалить коллекцию Qdrant: {e}")
+
+
+@app.command("kb-build")
+def kb_build_cmd(
+    flow: str | None = typer.Option(None, "--flow", help="Обработать только один поток по имени."),
+    chunk_size: int = typer.Option(30, help="Размер чанка (сообщений) для ETL."),
+    max_chunks: int | None = typer.Option(None, help="Ограничить количество чанков (отладка)."),
+) -> None:
+    """Запустить pipeline 'Раздел базы знаний' (ETL/summary/facts/QA)."""
+    s = get_settings()
+    print(f"[kb] open sqlite: {s.sqlite_path}", flush=True)
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    print(f"[kb] init db ok", flush=True)
+    print(f"[kb] llm base_url={s.vllm_base_url}", flush=True)
+    if not s.vllm_chat_model:
+        print("[kb] VLLM_CHAT_MODEL not set → GET /v1/models", flush=True)
+    llm = OpenAICompatClient(base_url=s.vllm_base_url, api_key=s.vllm_api_key)
+    llm_model = _resolve_vllm_chat_model(llm, s.vllm_chat_model)
+    print(f"[kb] llm model={llm_model}", flush=True)
+
+    cancelled = {"flag": False}
+
+    def _on_term(signum, frame) -> None:  # noqa: ANN001
+        cancelled["flag"] = True
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+
+    rows = conn.execute(
+        "SELECT flow_id, name, pipeline_key FROM flows ORDER BY flow_id;"
+    ).fetchall()
+    if flow:
+        rows = [r for r in rows if str(r["name"]) == flow]
+        if not rows:
+            raise typer.BadParameter(f"Поток не найден: {flow}")
+    else:
+        rows = [r for r in rows if str(r["pipeline_key"] or "") == "kb_split"]
+
+    if not rows:
+        console.print("[yellow]WARN[/yellow] Нет потоков для обработки (pipeline=kb_split).")
+        return
+
+    def emit(payload: dict[str, Any]) -> None:
+        print("@@progress " + json.dumps(payload, ensure_ascii=False), flush=True)
+
+    total = {"chunks": 0, "summaries": 0, "facts": 0, "qa": 0}
+    for r in rows:
+        if cancelled["flag"]:
+            log("[kb] cancelled")
+            break
+        fid = int(r["flow_id"])
+        name = str(r["name"])
+        emit({"kind": "stage", "stage": "kb", "status": "start", "msg": f"flow={name}"})
+        console.print(f"[cyan]KB[/cyan] поток='{name}'")
+        stats = run_kb_pipeline(
+            conn=conn,
+            flow_id=fid,
+            flow_name=name,
+            llm=llm,
+            llm_model=llm_model,
+            chunk_size=chunk_size,
+            max_chunks=max_chunks,
+            progress=emit,
+            log=log,
+            should_cancel=lambda: bool(cancelled["flag"]),
+        )
+        for k in total:
+            total[k] += int(stats.get(k, 0))
+        console.print(
+            f"  chunks={stats['chunks']} summaries={stats['summaries']} facts={stats['facts']} qa={stats['qa']}"
+        )
+        emit({"kind": "stage", "stage": "kb", "status": "done", "msg": f"flow={name}"})
+        if cancelled["flag"]:
+            log("[kb] cancelled")
+            break
+    console.print(
+        f"[green]OK[/green] всего: chunks={total['chunks']} summaries={total['summaries']} facts={total['facts']} qa={total['qa']}"
+    )
+
+
+@app.command("kb-report-json")
+def kb_report_json_cmd(
+    flow: str = typer.Option(..., "--flow", help="Имя потока."),
+) -> None:
+    """Показать мини-отчёт по KB (JSON)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    row = conn.execute("SELECT flow_id, name FROM flows WHERE name=?", (flow,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: {flow}")
+    fid = int(row["flow_id"])
+    counts = {
+        "chunks": 0,
+        "summaries": 0,
+        "facts": 0,
+        "qa": 0,
+    }
+    counts["chunks"] = int(
+        conn.execute("SELECT COUNT(*) AS n FROM kb_chunks WHERE flow_id=?", (fid,)).fetchone()["n"]
+    )
+    counts["summaries"] = int(
+        conn.execute("SELECT COUNT(*) AS n FROM kb_summaries WHERE flow_id=?", (fid,)).fetchone()["n"]
+    )
+    counts["facts"] = int(
+        conn.execute("SELECT COUNT(*) AS n FROM kb_facts WHERE flow_id=?", (fid,)).fetchone()["n"]
+    )
+    counts["qa"] = int(
+        conn.execute("SELECT COUNT(*) AS n FROM kb_qa WHERE flow_id=?", (fid,)).fetchone()["n"]
+    )
+    payload = {"flow_id": fid, "name": str(row["name"]), **counts}
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+@app.command("kb-reset-cursor")
+def kb_reset_cursor_cmd(
+    flow: str = typer.Option(..., "--flow", help="Имя потока."),
+) -> None:
+    """Сбросить курсор KB для потока (перечитать всё заново)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    row = conn.execute("SELECT flow_id, name FROM flows WHERE name=?", (flow,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: {flow}")
+    fid = int(row["flow_id"])
+    conn.execute("DELETE FROM kb_flow_cursors WHERE flow_id=?;", (fid,))
+    conn.commit()
+    console.print(f"[green]OK[/green] сброшен курсор KB: flow_id={fid} ({row['name']})")
 
 
 @app.command("flow-dialog-add-id")
@@ -689,6 +836,14 @@ def ingest_flow_cmd(
         raise typer.BadParameter("Для ingest-channel нужны TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
     conn = connect(s.sqlite_path)
     init_db(conn)
+    per_chat_limit = (
+        per_chat_limit_messages if per_chat_limit_messages is not None else s.ingest_per_chat_limit_messages
+    )
+    auto_cycle = per_chat_limit is not None
+    console.print(f"[cyan]Ingest[/cyan] per_chat_limit_messages={per_chat_limit} auto_cycle={auto_cycle}")
+    cleaned = cleanup_broken_raw_json(conn, log=lambda msg: print(msg, flush=True))
+    if cleaned:
+        console.print(f"[yellow]WARN[/yellow] raw_json очищено: {cleaned}")
     row = conn.execute("SELECT flow_id FROM flows WHERE name=?", (name,)).fetchone()
     if row is None:
         raise typer.BadParameter(f"Поток не найден: {name}")
@@ -696,6 +851,9 @@ def ingest_flow_cmd(
     ids = [int(r["dialog_id"]) for r in conn.execute("SELECT dialog_id FROM flow_dialogs WHERE flow_id=?", (fid,))]
     if not ids:
         raise typer.BadParameter(f"В потоке '{name}' нет диалогов.")
+    console.print(f"[cyan]Ingest[/cyan] flow='{name}' dialogs={len(ids)}")
+    def emit(payload: dict[str, Any]) -> None:
+        print("@@progress " + json.dumps(payload, ensure_ascii=False), flush=True)
     stats = asyncio.run(
         telegram_ingest(
             conn=conn,
@@ -704,15 +862,47 @@ def ingest_flow_cmd(
             api_hash=s.telegram_api_hash,
             limit_chats=None,
             only_chat_ids=ids,
-            per_chat_limit_messages=per_chat_limit_messages,
+            per_chat_limit_messages=per_chat_limit,
             batch_size=s.ingest_batch_size,
             login_method=login,
             force_sms=False,
+            log=lambda msg: print(msg, flush=True),
+            progress=emit,
+            auto_cycle=auto_cycle,
         )
     )
     console.print(
         f"[green]OK[/green] Поток: {name}. Чатов обработано: {stats.chats_processed}, новых сообщений: {stats.messages_inserted}"
     )
+
+
+@app.command("ingest-reset-cursor")
+def ingest_reset_cursor_cmd(
+    flow: str = typer.Option(..., "--flow", help="Имя потока."),
+) -> None:
+    """Сбросить ingest-курсор для потока (перечитать с начала)."""
+    s = get_settings()
+    conn = connect(s.sqlite_path)
+    init_db(conn)
+    row = conn.execute("SELECT flow_id, name FROM flows WHERE name=?", (flow,)).fetchone()
+    if row is None:
+        raise typer.BadParameter(f"Поток не найден: {flow}")
+    fid = int(row["flow_id"])
+    ids = [
+        int(r["dialog_id"])
+        for r in conn.execute(
+            "SELECT dialog_id FROM flow_dialogs WHERE flow_id=?;",
+            (fid,),
+        )
+    ]
+    if not ids:
+        raise typer.BadParameter(f"В потоке '{flow}' нет диалогов.")
+    conn.executemany(
+        "UPDATE chats SET last_ingested_message_id=NULL WHERE chat_id=?;",
+        [(i,) for i in ids],
+    )
+    conn.commit()
+    console.print(f"[green]OK[/green] ingest-курсор сброшен: поток '{flow}', чатов={len(ids)}")
 
 # --- Deprecated aliases (временная совместимость) ---
 @app.command("channel-create", hidden=True)
