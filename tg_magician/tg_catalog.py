@@ -130,7 +130,7 @@ async def sync_catalog(
         cur.execute(
             """
             INSERT INTO tg_dialogs(dialog_id, title, username, dialog_type, is_pinned, unread_count, raw_json, photo_id)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT(dialog_id) DO UPDATE SET
                 title=excluded.title,
                 username=excluded.username,
@@ -201,8 +201,8 @@ async def sync_catalog(
     conn.execute(
         """
         CREATE TEMP TABLE tg_folder_dialogs_stage(
-            folder_id INTEGER NOT NULL,
-            dialog_id INTEGER NOT NULL,
+            folder_id BIGINT NOT NULL,
+            dialog_id BIGINT NOT NULL,
             PRIMARY KEY(folder_id, dialog_id)
         );
         """
@@ -230,7 +230,7 @@ async def sync_catalog(
         conn.execute(
             """
             INSERT INTO tg_folders(folder_id, title, raw_json)
-            VALUES(?, ?, ?)
+            VALUES(%s, %s, %s)
             ON CONFLICT(folder_id) DO UPDATE SET title=excluded.title, raw_json=excluded.raw_json;
             """,
             (fid, title, json.dumps(raw, ensure_ascii=False, default=_json_default) if raw is not None else None),
@@ -242,13 +242,13 @@ async def sync_catalog(
             # PeerUser/PeerChat/PeerChannel
             did = int(getattr(p, "user_id", 0) or getattr(p, "chat_id", 0) or getattr(p, "channel_id", 0) or 0)
             if did:
-                conn.execute("INSERT OR IGNORE INTO tg_folder_dialogs_stage(folder_id, dialog_id) VALUES(?, ?);", (fid, did))
+                conn.execute("INSERT INTO tg_folder_dialogs_stage(folder_id, dialog_id) VALUES(%s, %s) ON CONFLICT DO NOTHING;", (fid, did))
                 link_n += 1
 
     # Атомарно заменяем связи
     conn.execute("DELETE FROM tg_folder_dialogs;")
     conn.execute(
-        "INSERT OR IGNORE INTO tg_folder_dialogs(folder_id, dialog_id) SELECT folder_id, dialog_id FROM tg_folder_dialogs_stage;"
+        "INSERT INTO tg_folder_dialogs(folder_id, dialog_id) SELECT folder_id, dialog_id FROM tg_folder_dialogs_stage ON CONFLICT DO NOTHING;"
     )
     conn.commit()
     _emit(
@@ -274,15 +274,24 @@ def catalog_snapshot(conn) -> dict[str, Any]:
     for r in conn.execute("SELECT folder_id, dialog_id FROM tg_folder_dialogs;"):
         folder_map.setdefault(int(r["folder_id"]), []).append(int(r["dialog_id"]))
 
-    # Быстрый подсчёт сообщений по chat_id из локальной SQLite.
-    # Это не требует похода в Telegram и обычно быстро даже на сотнях тысяч сообщений.
+    # Быстрый подсчёт сообщений по chat_id из локальной Postgres.
+    # Если таблица messages очень большая, ограничим время запроса и тихо пропустим счётчики.
     msg_counts: dict[int, int] = {}
     try:
+        try:
+            conn.execute("SET statement_timeout = '2s';")
+        except Exception:
+            pass
         for r in conn.execute("SELECT chat_id, COUNT(*) AS n FROM messages GROUP BY chat_id;"):
             msg_counts[int(r["chat_id"])] = int(r["n"] or 0)
     except Exception:
         # Если таблицы messages ещё нет / БД неинициализирована — просто не показываем счётчики.
         msg_counts = {}
+    finally:
+        try:
+            conn.execute("SET statement_timeout = '0';")
+        except Exception:
+            pass
 
     dialogs = []
     for r in conn.execute(
@@ -308,7 +317,7 @@ def catalog_snapshot(conn) -> dict[str, Any]:
     ):
         fid = int(f["flow_id"])
         pkey = f["pipeline_key"]
-        ds = [int(r["dialog_id"]) for r in conn.execute("SELECT dialog_id FROM flow_dialogs WHERE flow_id=?", (fid,))]
+        ds = [int(r["dialog_id"]) for r in conn.execute("SELECT dialog_id FROM flow_dialogs WHERE flow_id=%s", (fid,))]
         flows.append(
             {
                 "flow_id": fid,

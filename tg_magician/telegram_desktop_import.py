@@ -91,7 +91,7 @@ def _load_json(path: Path) -> Any:
 def _iter_chat_objects_from_json(obj: Any, base_dir: Path) -> Iterable[dict[str, Any]]:
     """
     Поддерживаем несколько распространённых структур:
-    - chat.json с полями {id?, name/title?, type?, messages:[...]}
+    - chat.json с полями {id%s, name/title%s, type%s, messages:[...]}
     - result.json где chats.list содержит чаты (иногда с file path)
     """
     if not isinstance(obj, dict):

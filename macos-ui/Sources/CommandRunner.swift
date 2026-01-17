@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 
 @MainActor
 final class CommandRunner: ObservableObject {
@@ -11,16 +10,13 @@ final class CommandRunner: ObservableObject {
     @Published var isPaused: Bool = false
     @Published var currentCommand: String?
 
-    // Прогресс (машиночитаемый) — приходит из Python строками вида:
-    // @@progress {"kind":"stage","stage":"dialogs","status":"start","msg":"..."}
     @Published var progressStage: String?
     @Published var progressMessage: String?
     @Published var progressDone: Int?
     @Published var progressTotal: Int?
 
-    private var process: Process?
-    private var stdoutTask: Task<Void, Never>?
-    private var stderrTask: Task<Void, Never>?
+    private var jobId: String?
+    private var pollTask: Task<Void, Never>?
 
     func clear() {
         output = ""
@@ -33,128 +29,100 @@ final class CommandRunner: ObservableObject {
         progressTotal = nil
         isPaused = false
         currentCommand = nil
+        jobId = nil
     }
 
-    func stop() {
+    func stop(baseUrl: String) {
+        guard let currentJobId = jobId else { return }
+        Task {
+            let client = ApiClient(baseUrl: baseUrl)
+            try? await client.cancel(jobId: currentJobId)
+        }
         isPaused = false
-        process?.terminate()
     }
 
-    func run(shellCommand: String, cwd: URL) {
+    func run(command: String, baseUrl: String) {
         guard !isRunning else { return }
-
+        clear()
         isRunning = true
-        lastExitCode = nil
-        lastError = nil
-        progressStage = nil
-        progressMessage = nil
-        progressDone = nil
-        progressTotal = nil
-        isPaused = false
-        currentCommand = shellCommand
+        currentCommand = command
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = ["-lc", shellCommand]
-        p.currentDirectoryURL = cwd
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = errPipe
-
-        func handleProgressLine(_ line: String) -> Bool {
-            guard line.hasPrefix("@@progress ") else { return false }
-            let jsonText = String(line.dropFirst("@@progress ".count))
-            guard let data = jsonText.data(using: .utf8) else { return true }
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let obj = try JSONSerialization.jsonObject(with: data, options: [])
-                guard let dict = obj as? [String: Any] else { return true }
-                if let stage = dict["stage"] as? String { progressStage = stage }
-                if let msg = dict["msg"] as? String { progressMessage = msg }
-                if let done = dict["done"] as? Int { progressDone = done }
-                if let total = dict["total"] as? Int { progressTotal = total }
-                if let status = dict["status"] as? String, status == "done" {
-                    // Для удобства UI: если стадия завершена, сбросим счётчик, но оставим stage/msg.
-                    progressDone = nil
-                    progressTotal = nil
-                }
+                let client = ApiClient(baseUrl: baseUrl)
+                let resp = try await client.start(command: command)
+                self.jobId = resp.job_id
+                try await self.pollJob(jobId: resp.job_id, baseUrl: baseUrl)
             } catch {
-                // Игнорируем ошибки парсинга прогресса
-            }
-            return true
-        }
-
-        func append(_ s: String) {
-            output += s
-            // Простая эвристика: ловим tg://login?token=...
-            if let range = output.range(of: "tg://login?token=", options: .backwards) {
-                let tail = String(output[range.lowerBound...])
-                if let end = tail.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == " " }) {
-                    lastQRURL = String(tail[..<end])
-                } else {
-                    lastQRURL = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
-        }
-
-        stdoutTask = Task.detached { [outPipe] in
-            do {
-                for try await chunk in outPipe.fileHandleForReading.bytes.lines {
-                    await MainActor.run {
-                        if !handleProgressLine(chunk) {
-                            append(chunk + "\n")
-                        }
-                    }
-                }
-            } catch {
-                await MainActor.run { append("[stdout] read error: \(error)\n") }
-            }
-        }
-        stderrTask = Task.detached { [errPipe] in
-            do {
-                for try await chunk in errPipe.fileHandleForReading.bytes.lines {
-                    await MainActor.run {
-                        if !handleProgressLine(chunk) {
-                            append(chunk + "\n")
-                        }
-                    }
-                }
-            } catch {
-                await MainActor.run { append("[stderr] read error: \(error)\n") }
-            }
-        }
-
-        do {
-            try p.run()
-        } catch {
-            isRunning = false
-            lastError = "Не удалось запустить процесс: \(error)"
-            return
-        }
-
-        process = p
-        p.terminationHandler = { proc in
-            Task { @MainActor in
-                self.lastExitCode = proc.terminationStatus
+                self.lastError = "Не удалось запустить задачу: \(error.localizedDescription)"
                 self.isRunning = false
-                self.isPaused = false
             }
+        }
+    }
+
+    private func pollJob(jobId: String, baseUrl: String) async throws {
+        let client = ApiClient(baseUrl: baseUrl)
+        var offset = 0
+        while true {
+            try Task.checkCancellation()
+            let status = try await client.jobStatus(jobId: jobId, offset: offset)
+            offset = status.next_offset
+            await MainActor.run {
+                for line in status.logs {
+                    append(line)
+                }
+                if let progress = status.progress {
+                    if let stage = progress["stage"]?.value as? String { progressStage = stage }
+                    if let msg = progress["msg"]?.value as? String { progressMessage = msg }
+                    if let done = progress["done"]?.value as? Int { progressDone = done } else if let done = progress["done"]?.value as? Double { progressDone = Int(done) }
+                    if let total = progress["total"]?.value as? Int { progressTotal = total } else if let total = progress["total"]?.value as? Double { progressTotal = Int(total) }
+                    if let status = progress["status"]?.value as? String, status == "done" {
+                        progressDone = nil
+                        progressTotal = nil
+                    }
+                }
+            }
+            if status.status != "running" {
+                await MainActor.run {
+                    if status.status == "done" {
+                        lastExitCode = 0
+                    } else {
+                        lastExitCode = 1
+                        if let err = status.error {
+                            lastError = err
+                        }
+                    }
+                    isRunning = false
+                    isPaused = false
+                    self.jobId = nil
+                }
+                break
+            }
+            try await Task.sleep(nanoseconds: 800_000_000)
         }
     }
 
     func pause() {
-        guard let proc = process, proc.isRunning else { return }
-        if kill(proc.processIdentifier, SIGSTOP) == 0 {
-            isPaused = true
-        }
+        // В API-режиме пауза не поддерживается.
+        isPaused = false
     }
 
     func resume() {
-        guard let proc = process, proc.isRunning else { return }
-        if kill(proc.processIdentifier, SIGCONT) == 0 {
-            isPaused = false
+        // В API-режиме пауза не поддерживается.
+        isPaused = false
+    }
+
+    private func append(_ s: String) {
+        output += s
+        if let range = output.range(of: "tg://login?token=", options: .backwards) {
+            let tail = String(output[range.lowerBound...])
+            if let end = tail.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == " " }) {
+                lastQRURL = String(tail[..<end])
+            } else {
+                lastQRURL = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
     }
 }
-

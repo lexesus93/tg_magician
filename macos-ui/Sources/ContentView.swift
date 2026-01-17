@@ -6,6 +6,7 @@ struct ContentView: View {
     @StateObject private var avatarStore = AvatarStore()
     @StateObject private var previewStore = DialogPreviewStore()
     @StateObject private var previewPopover = PreviewPopoverManager()
+    @StateObject private var kbGraphStore = KBGraphStore()
 
     private enum ConnState: Equatable {
         case idle
@@ -28,6 +29,7 @@ struct ContentView: View {
     @AppStorage("projectPath") private var projectPath: String = ""
     @AppStorage("envPath") private var envPath: String = ""
     @AppStorage("venvActivatePath") private var venvActivatePath: String = ""
+    @AppStorage("apiBaseUrl") private var apiBaseUrl: String = "http://127.0.0.1:8088"
 
     @State private var envLines: [EnvLine] = []
     @State private var envLoaded: Bool = false
@@ -62,8 +64,25 @@ struct ContentView: View {
     @State private var flowEditorCompactDialogs: Bool = true
     @State private var hoveredFlowEditorDialogId: Int? = nil
     @State private var previewDialogId: Int? = nil
-    @State private var kbReport: (chunks: Int, summaries: Int, facts: Int, qa: Int)?
+    @State private var kbReport: KbReport?
     @State private var kbReportError: String?
+    @State private var kbChunks: [KbChunkView] = []
+    @State private var kbChunksError: String?
+    @State private var kbChunksLimit: Int = 20
+    @State private var kbChunksOffset: Int = 0
+    @State private var kbChunksLoading: Bool = false
+    @State private var kbChunksFlowName: String?
+    @State private var kbSelectedChunkId: Int? = nil
+    @State private var kbThreads: [KbThreadView] = []
+    @State private var kbThreadsError: String?
+    @State private var kbThreadsLimit: Int = 20
+    @State private var kbThreadsOffset: Int = 0
+    @State private var kbThreadsLoading: Bool = false
+    @State private var kbThreadsFlowName: String?
+    @State private var kbSelectedThreadId: Int? = nil
+    @State private var kbViewMode: KbViewMode = .threads
+    @State private var kbGraphWindow: NSWindow? = nil
+    @State private var kbGraphWindowCloseObserver: NSObjectProtocol? = nil
     @State private var isResetKbCursorConfirmPresented: Bool = false
     @State private var resetKbCursorFlowName: String?
     @State private var isResetIngestCursorConfirmPresented: Bool = false
@@ -116,7 +135,7 @@ struct ContentView: View {
                 venvActivatePath = URL(fileURLWithPath: projectPath).appendingPathComponent(".venv/bin/activate").path
             }
             loadEnv()
-            if !didSyncFlowsOnStart, !projectPath.isEmpty, !venvActivatePath.isEmpty {
+            if !didSyncFlowsOnStart, !apiBaseUrl.isEmpty {
                 didSyncFlowsOnStart = true
                 pendingCatalogReloadAfterCommand = true
                 runPython("python -m tg_magician flow-sync-qdrant")
@@ -145,8 +164,87 @@ struct ContentView: View {
     private enum FlowEditorTab: String, CaseIterable, Identifiable {
         case settings = "Настройки"
         case pipeline = "Пайплайн"
+        case kb = "База знаний"
 
         var id: String { rawValue }
+    }
+
+    private struct KbReport: Decodable {
+        let chunks: Int
+        let summaries: Int
+        let facts: Int
+        let qa: Int
+        let threads: Int?
+        let thread_summaries: Int?
+        let thread_facts: Int?
+        let thread_qa: Int?
+    }
+
+    private enum KbViewMode: String, CaseIterable, Identifiable {
+        case threads = "Цепочки"
+        case chunks = "Чанки"
+
+        var id: String { rawValue }
+    }
+
+    private struct KbFactView: Identifiable, Decodable {
+        let fact_id: Int
+        let text: String
+        let type: String
+        let entities: [String]
+        let source_message_ids: [Int]
+
+        var id: Int { fact_id }
+    }
+
+    private struct KbQaView: Identifiable, Decodable {
+        let qa_id: Int
+        let question: String
+        let answer: String
+        let source_message_ids: [Int]
+
+        var id: Int { qa_id }
+    }
+
+    private struct KbChunkView: Identifiable, Decodable {
+        let chunk_id: Int
+        let chat_id: Int
+        let start_message_id: Int
+        let end_message_id: Int
+        let message_count: Int
+        let created_at: String?
+        let text: String
+        let summary: String
+        let facts: [KbFactView]
+        let qa: [KbQaView]
+
+        var id: Int { chunk_id }
+    }
+
+    private struct KbThreadView: Identifiable, Decodable {
+        let thread_id: Int
+        let chat_id: Int
+        let thread_type: String
+        let window_start_message_id: Int
+        let window_end_message_id: Int
+        let start_message_id: Int
+        let end_message_id: Int
+        let message_count: Int
+        let created_at: String?
+        let text: String
+        let summary: String
+        let facts: [KbFactView]
+        let qa: [KbQaView]
+
+        var id: Int { thread_id }
+    }
+
+    private struct KbChunksResponse: Decodable {
+        let chunks: [KbChunkView]
+    }
+
+    private struct KbThreadsResponse: Decodable {
+        let threads: [KbThreadView]
     }
 
     private var topBar: some View {
@@ -173,7 +271,7 @@ struct ContentView: View {
             }
             if runner.isRunning {
                 Text("Running…")
-                Button("Stop") { runner.stop() }
+                Button("Stop") { runner.stop(baseUrl: apiBaseUrl) }
             } else if let code = runner.lastExitCode {
                 Text("Exit: \(code)")
             }
@@ -200,7 +298,7 @@ struct ContentView: View {
         if let msg = runner.progressMessage, !msg.isEmpty {
             parts.append("— \(msg)")
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     private var isIngestFlowRunning: Bool {
@@ -276,6 +374,11 @@ struct ContentView: View {
                         Button("Browse…") { pickActivateFile() }
                     }
                     HStack {
+                        Text("API base URL")
+                            .frame(width: 120, alignment: .leading)
+                        TextField("http://127.0.0.1:8088", text: $apiBaseUrl)
+                    }
+                    HStack {
                         Button("Reload .env") { loadEnv() }
                         Button("Save .env") { saveEnv() }
                             .disabled(!envLoaded)
@@ -330,7 +433,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 12) {
                 GroupBox("Telegram") {
                     VStack(alignment: .leading, spacing: 8) {
-                        // Каталог Telegram (быстрый snapshot из SQLite)
+                        // Каталог Telegram (быстрый snapshot из Postgres)
                         HStack {
                             Button("Sync dialogs/folders") {
                                 // По умолчанию: больше прогресса, чаще коммитим, чтобы stop/resume работал.
@@ -646,18 +749,11 @@ struct ContentView: View {
     }
 
     private func runPython(_ cmd: String) {
-        guard !projectPath.isEmpty else {
-            envLoadError = "Укажите Project path в Settings."
+        guard !apiBaseUrl.isEmpty else {
+            envLoadError = "Укажите API base URL в Settings."
             return
         }
-        guard !venvActivatePath.isEmpty else {
-            envLoadError = "Укажите путь к .venv/bin/activate в Settings."
-            return
-        }
-        let cwd = URL(fileURLWithPath: projectPath, isDirectory: true)
-        // Запускаем в интерактивном шелле, активируем venv.
-        let shell = "cd \"\(escapePath(projectPath))\" && source \"\(escapePath(venvActivatePath))\" && PYTHONUNBUFFERED=1 \(cmd)"
-        runner.run(shellCommand: shell, cwd: cwd)
+        runner.run(command: cmd, baseUrl: apiBaseUrl)
     }
 
     private func loadEnv() {
@@ -682,52 +778,27 @@ struct ContentView: View {
 
     private func loadCatalog() {
         catalogError = nil
-        guard !projectPath.isEmpty else {
-            catalogError = "Укажите Project path в Settings."
-            return
-        }
-        guard !venvActivatePath.isEmpty else {
-            catalogError = "Укажите путь к .venv/bin/activate в Settings."
+        guard !apiBaseUrl.isEmpty else {
+            catalogError = "Укажите API base URL в Settings."
             return
         }
 
-        // Запускаем python и получаем JSON snapshot, затем парсим локально.
-        // Важно: не блокируем main thread (waitUntilExit / readDataToEndOfFile).
-        let cwd = URL(fileURLWithPath: projectPath, isDirectory: true)
-        let shell = "cd \"\(escapePath(projectPath))\" && source \"\(escapePath(venvActivatePath))\" && python -m tg_magician catalog-json"
-
-        Task.detached(priority: .userInitiated) { [shell, cwd] in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-lc", shell]
-            p.currentDirectoryURL = cwd
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-
+        let cmd = "python -m tg_magician catalog-json"
+        Task { [apiBaseUrl] in
+            let client = ApiClient(baseUrl: apiBaseUrl)
             do {
-                try p.run()
+                let resp = try await client.runAndWait(command: cmd)
+                if resp.exit_code != 0 {
+                    let tail = resp.stderr.split(whereSeparator: \.isNewline).suffix(8).joined(separator: "\n")
+                    await MainActor.run { self.catalogError = "catalog-json exit=\(resp.exit_code). \(tail)" }
+                    return
+                }
+                await MainActor.run {
+                    self.catalogRawJSON = resp.stdout
+                    self.parseCatalogJSON()
+                }
             } catch {
-                await MainActor.run { self.catalogError = "Не удалось запустить catalog-json: \(error)" }
-                return
-            }
-
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-
-            if p.terminationStatus != 0 {
-                let es = String(data: errData, encoding: .utf8) ?? ""
-                await MainActor.run { self.catalogError = "catalog-json exit=\(p.terminationStatus). \(es)" }
-                return
-            }
-
-            let json = String(data: outData, encoding: .utf8) ?? ""
-            await MainActor.run {
-                self.catalogRawJSON = json
-                self.parseCatalogJSON()
+                await MainActor.run { self.catalogError = "Не удалось вызвать API: \(error.localizedDescription)" }
             }
         }
     }
@@ -735,56 +806,190 @@ struct ContentView: View {
     private func loadKbReport(flowName: String) {
         kbReportError = nil
         kbReport = nil
-        guard !projectPath.isEmpty else {
-            kbReportError = "Укажите Project path в Settings."
-            return
-        }
-        guard !venvActivatePath.isEmpty else {
-            kbReportError = "Укажите путь к .venv/bin/activate в Settings."
+        guard !apiBaseUrl.isEmpty else {
+            kbReportError = "Укажите API base URL в Settings."
             return
         }
 
-        let cwd = URL(fileURLWithPath: projectPath, isDirectory: true)
-        let shell = "cd \"\(escapePath(projectPath))\" && source \"\(escapePath(venvActivatePath))\" && python -m tg_magician kb-report-json --flow \"\(escape(flowName))\""
-
-        Task.detached(priority: .userInitiated) { [shell, cwd] in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-lc", shell]
-            p.currentDirectoryURL = cwd
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-
+        let cmd = "python -m tg_magician kb-report-json --flow \"\(escape(flowName))\""
+        Task { [apiBaseUrl] in
+            let client = ApiClient(baseUrl: apiBaseUrl)
             do {
-                try p.run()
-            } catch {
-                await MainActor.run { self.kbReportError = "Не удалось запустить kb-report-json: \(error)" }
-                return
-            }
-
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-
-            if p.terminationStatus != 0 {
-                let es = String(data: errData, encoding: .utf8) ?? ""
-                await MainActor.run { self.kbReportError = "kb-report-json exit=\(p.terminationStatus). \(es)" }
-                return
-            }
-
-            let json = String(data: outData, encoding: .utf8) ?? ""
-            struct Report: Decodable { let chunks: Int; let summaries: Int; let facts: Int; let qa: Int }
-            guard let data = json.data(using: .utf8) else { return }
-            do {
-                let r = try JSONDecoder().decode(Report.self, from: data)
-                await MainActor.run { self.kbReport = (chunks: r.chunks, summaries: r.summaries, facts: r.facts, qa: r.qa) }
+                let resp = try await client.runAndWait(command: cmd)
+                if resp.exit_code != 0 {
+                    let tail = resp.stderr.split(whereSeparator: \.isNewline).suffix(8).joined(separator: "\n")
+                    await MainActor.run { self.kbReportError = "kb-report-json exit=\(resp.exit_code). \(tail)" }
+                    return
+                }
+                guard let data = resp.stdout.data(using: .utf8) else { return }
+                let r = try JSONDecoder().decode(KbReport.self, from: data)
+                await MainActor.run { self.kbReport = r }
             } catch {
                 await MainActor.run { self.kbReportError = "Не удалось распарсить kb-report-json: \(error)" }
             }
         }
+    }
+
+    private func loadKbChunks(flowName: String) {
+        kbChunksError = nil
+        kbChunksLoading = true
+        kbChunks = []
+        kbSelectedChunkId = nil
+        guard !apiBaseUrl.isEmpty else {
+            kbChunksError = "Укажите API base URL в Settings."
+            kbChunksLoading = false
+            return
+        }
+
+        let lim = max(1, min(200, kbChunksLimit))
+        let off = max(0, kbChunksOffset)
+        let cmd = "python -m tg_magician kb-chunks-json --flow \"\(escape(flowName))\" --limit \(lim) --offset \(off)"
+
+        Task { [apiBaseUrl] in
+            let client = ApiClient(baseUrl: apiBaseUrl)
+            do {
+                let resp = try await client.runAndWait(command: cmd)
+                if resp.exit_code != 0 {
+                    let tail = resp.stderr.split(whereSeparator: \.isNewline).suffix(8).joined(separator: "\n")
+                    await MainActor.run {
+                        self.kbChunksError = "kb-chunks-json exit=\(resp.exit_code). \(tail)"
+                        self.kbChunksLoading = false
+                    }
+                    return
+                }
+                guard let data = resp.stdout.data(using: .utf8) else { return }
+                let r = try JSONDecoder().decode(KbChunksResponse.self, from: data)
+                await MainActor.run {
+                    self.kbChunksFlowName = flowName
+                    self.kbChunks = r.chunks
+                    self.kbChunksLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.kbChunksError = "Не удалось распарсить kb-chunks-json: \(error)"
+                    self.kbChunksLoading = false
+                }
+            }
+        }
+    }
+
+    private func loadKbThreads(flowName: String) {
+        kbThreadsError = nil
+        kbThreadsLoading = true
+        kbThreads = []
+        kbSelectedThreadId = nil
+        guard !apiBaseUrl.isEmpty else {
+            kbThreadsError = "Укажите API base URL в Settings."
+            kbThreadsLoading = false
+            return
+        }
+
+        let lim = max(1, min(200, kbThreadsLimit))
+        let off = max(0, kbThreadsOffset)
+        let cmd = "python -m tg_magician kb-threads-json --flow \"\(escape(flowName))\" --limit \(lim) --offset \(off)"
+
+        Task { [apiBaseUrl] in
+            let client = ApiClient(baseUrl: apiBaseUrl)
+            do {
+                let resp = try await client.runAndWait(command: cmd)
+                if resp.exit_code != 0 {
+                    let tail = resp.stderr.split(whereSeparator: \.isNewline).suffix(8).joined(separator: "\n")
+                    await MainActor.run {
+                        self.kbThreadsError = "kb-threads-json exit=\(resp.exit_code). \(tail)"
+                        self.kbThreadsLoading = false
+                    }
+                    return
+                }
+                guard let data = resp.stdout.data(using: .utf8) else { return }
+                let r = try JSONDecoder().decode(KbThreadsResponse.self, from: data)
+                await MainActor.run {
+                    self.kbThreadsFlowName = flowName
+                    self.kbThreads = r.threads
+                    self.kbThreadsLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.kbThreadsError = "Не удалось распарсить kb-threads-json: \(error)"
+                    self.kbThreadsLoading = false
+                }
+            }
+        }
+    }
+
+    private func loadKbGraph(flowName: String) {
+        kbGraphStore.error = nil
+        kbGraphStore.isLoading = true
+        guard !apiBaseUrl.isEmpty else {
+            kbGraphStore.error = "Укажите API base URL в Settings."
+            kbGraphStore.isLoading = false
+            return
+        }
+        kbGraphStore.flowName = flowName
+        let cmd = "python -m tg_magician kb-graph-json --flow \"\(escape(flowName))\""
+
+        Task { [apiBaseUrl] in
+            let client = ApiClient(baseUrl: apiBaseUrl)
+            do {
+                let resp = try await client.runAndWait(command: cmd)
+                if resp.exit_code != 0 {
+                    let tail = resp.stderr.split(whereSeparator: \.isNewline).suffix(8).joined(separator: "\n")
+                    await MainActor.run {
+                        self.kbGraphStore.error = "kb-graph-json exit=\(resp.exit_code). \(tail)"
+                        self.kbGraphStore.isLoading = false
+                    }
+                    return
+                }
+                await MainActor.run {
+                    self.kbGraphStore.json = resp.stdout
+                    self.kbGraphStore.isLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.kbGraphStore.error = "Не удалось загрузить kb-graph-json: \(error)"
+                    self.kbGraphStore.isLoading = false
+                }
+            }
+        }
+    }
+
+    private func openKbGraphWindow(flowName: String) {
+        if let win = kbGraphWindow {
+            win.title = "KB Graph — \(flowName)"
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            let view = KBGraphWindowView(
+                store: kbGraphStore,
+                onRefresh: { loadKbGraph(flowName: flowName) }
+            )
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+                styleMask: [.titled, .resizable, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "KB Graph — \(flowName)"
+            win.contentView = NSHostingView(rootView: view)
+            win.makeKeyAndOrderFront(nil)
+            kbGraphWindow = win
+            if let obs = kbGraphWindowCloseObserver {
+                NotificationCenter.default.removeObserver(obs)
+                kbGraphWindowCloseObserver = nil
+            }
+            kbGraphWindowCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: win,
+                queue: .main
+            ) { _ in
+                self.kbGraphWindow = nil
+                if let obs = self.kbGraphWindowCloseObserver {
+                    NotificationCenter.default.removeObserver(obs)
+                    self.kbGraphWindowCloseObserver = nil
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                (NSApp.mainWindow ?? NSApp.windows.first)?.makeKeyAndOrderFront(nil)
+            }
+        }
+        loadKbGraph(flowName: flowName)
     }
 
     private func parseCatalogJSON() {
@@ -892,6 +1097,16 @@ struct ContentView: View {
         selectedFlow?.name
     }
 
+    private var selectedKbChunk: KbChunkView? {
+        guard let id = kbSelectedChunkId else { return nil }
+        return kbChunks.first(where: { $0.chunk_id == id })
+    }
+
+    private var selectedKbThread: KbThreadView? {
+        guard let id = kbSelectedThreadId else { return nil }
+        return kbThreads.first(where: { $0.thread_id == id })
+    }
+
     private func dialogsForFlow(_ f: (id: Int, name: String, dialogIds: [Int], pipelineKey: String, pipelineTitle: String?, collection: String?)) -> [(id: Int, title: String, username: String?, type: String, messageCount: Int, photoId: Int?)] {
         let m = dialogsById
         let ds = f.dialogIds.compactMap { m[$0] }
@@ -989,6 +1204,15 @@ struct ContentView: View {
         flowEditorOriginalPipelineKey = f.pipelineKey
         flowEditorTab = .settings
         isFlowEditorPresented = true
+        kbChunks = []
+        kbChunksError = nil
+        kbChunksFlowName = nil
+        kbSelectedChunkId = nil
+        kbThreads = []
+        kbThreadsError = nil
+        kbThreadsFlowName = nil
+        kbSelectedThreadId = nil
+        kbViewMode = .threads
         loadKbReport(flowName: f.name)
     }
 
@@ -1187,13 +1411,53 @@ struct ContentView: View {
                             }
                             .padding(8)
                         }
+
+                        if isEdit {
+                            GroupBox("Миниотчёт") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Button("Обновить отчёт") {
+                                            guard let name = currentFlow?.name else { return }
+                                            loadKbReport(flowName: name)
+                                        }
+                                        .disabled(runner.isRunning)
+                                        Spacer()
+                                    }
+                                    if let err = kbReportError {
+                                        Text(err).foregroundColor(.red)
+                                    } else if let r = kbReport {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("chunks=\(r.chunks)  summaries=\(r.summaries)  facts=\(r.facts)  qa=\(r.qa)")
+                                            .font(.system(.caption, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                        if let t = r.threads {
+                                            let ts = r.thread_summaries ?? 0
+                                            let tf = r.thread_facts ?? 0
+                                            let tq = r.thread_qa ?? 0
+                                            Text("threads=\(t)  summaries=\(ts)  facts=\(tf)  qa=\(tq)")
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    } else {
+                                        Text("Нет данных — нажмите «Обновить отчёт».")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .padding(8)
+                            }
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
-                } else {
+                } else if flowEditorTab == .pipeline {
                     VStack(alignment: .leading, spacing: 12) {
                         GroupBox("Действия") {
                             VStack(alignment: .leading, spacing: 8) {
+                                Text("KB")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
                                 HStack(spacing: 10) {
                                     Button("Построить базу знаний") {
                                         guard let name = currentFlow?.name else { return }
@@ -1202,28 +1466,20 @@ struct ContentView: View {
                                         pendingKbReportFlowNameAfterReload = name
                                         runPython("python -m tg_magician kb-build --flow \"\(escape(name))\"")
                                     }
-                                    .disabled(flowEditorPipelineKey != "kb_split")
-                                    Button("Сбросить курсор") {
+                                    .disabled(!isEdit || runner.isRunning || flowEditorPipelineKey != "kb_split")
+                                    Button("Сбросить KB-курсор") {
                                         guard let name = currentFlow?.name else { return }
                                         resetKbCursorFlowName = name
                                         isResetKbCursorConfirmPresented = true
                                     }
-                                    Button("Ingest flow") {
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Button("Показать граф") {
                                         guard let name = currentFlow?.name else { return }
-                                        runPython("python -m tg_magician ingest-flow \"\(escape(name))\"")
+                                        openKbGraphWindow(flowName: name)
                                     }
-                                    Button("Сбросить ingest-курсор") {
-                                        guard let name = currentFlow?.name else { return }
-                                        resetIngestCursorFlowName = name
-                                        isResetIngestCursorConfirmPresented = true
-                                    }
-                                    Button("Index flow") {
-                                        guard let name = currentFlow?.name else { return }
-                                        runPython("python -m tg_magician index --flow \"\(escape(name))\"")
-                                    }
+                                    .disabled(!isEdit || runner.isRunning)
                                     Spacer()
                                 }
-                                .disabled(!isEdit || runner.isRunning)
                                 if isIngestFlowRunning {
                                     HStack(spacing: 10) {
                                         Button(runner.isPaused ? "Возобновить" : "Пауза") {
@@ -1234,7 +1490,7 @@ struct ContentView: View {
                                             }
                                         }
                                         Button("Стоп") {
-                                            runner.stop()
+                                            runner.stop(baseUrl: apiBaseUrl)
                                         }
                                         Text(runner.isPaused ? "Статус: пауза" : "Статус: работа")
                                             .font(.caption)
@@ -1246,6 +1502,54 @@ struct ContentView: View {
                                     Text("Для KB build выберите pipeline «Раздел базы знаний».")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
+                                }
+                                Divider()
+                                Text("Ingest")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                HStack(spacing: 10) {
+                                    Button("Ingest flow") {
+                                        guard let name = currentFlow?.name else { return }
+                                        runPython("python -m tg_magician ingest-flow \"\(escape(name))\"")
+                                    }
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Button("Сбросить ingest-курсор") {
+                                        guard let name = currentFlow?.name else { return }
+                                        resetIngestCursorFlowName = name
+                                        isResetIngestCursorConfirmPresented = true
+                                    }
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Spacer()
+                                }
+                                Divider()
+                                Text("Index")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                HStack(spacing: 10) {
+                                    Button("Index сообщения") {
+                                        guard let name = currentFlow?.name else { return }
+                                        runPython("python -m tg_magician index --flow \"\(escape(name))\"")
+                                    }
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Button("Index цепочки") {
+                                        guard let name = currentFlow?.name else { return }
+                                        runPython("python -m tg_magician index --flow \"\(escape(name))\" --threads")
+                                    }
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Button("Index KB") {
+                                        guard let name = currentFlow?.name else { return }
+                                        runPython("python -m tg_magician index --flow \"\(escape(name))\" --kb")
+                                    }
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Spacer()
+                                }
+                                HStack(spacing: 10) {
+                                    Button("Переиндексация сообщений") {
+                                        guard let name = currentFlow?.name else { return }
+                                        runPython("python -m tg_magician index --flow \"\(escape(name))\" --reindex")
+                                    }
+                                    .disabled(!isEdit || runner.isRunning)
+                                    Spacer()
                                 }
 
                                 HStack(spacing: 10) {
@@ -1300,30 +1604,380 @@ struct ContentView: View {
                             .padding(.horizontal, 8)
                             .padding(.bottom, 8)
                         }
-
-                        GroupBox("Миниотчёт") {
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        GroupBox("Навигация") {
                             VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Button("Обновить отчёт") {
-                                        guard let name = currentFlow?.name else { return }
-                                        loadKbReport(flowName: name)
+                                HStack(spacing: 10) {
+                                    Picker("", selection: $kbViewMode) {
+                                        ForEach(KbViewMode.allCases) { mode in
+                                            Text(mode.rawValue).tag(mode)
+                                        }
                                     }
-                                    .disabled(!isEdit || runner.isRunning)
+                                    .pickerStyle(.segmented)
+                                    .frame(maxWidth: 220)
+                                    Button("Обновить") {
+                                        guard let name = currentFlow?.name else { return }
+                                        if kbViewMode == .threads {
+                                            loadKbThreads(flowName: name)
+                                        } else {
+                                            loadKbChunks(flowName: name)
+                                        }
+                                    }
+                                    .disabled(!isEdit || runner.isRunning || kbChunksLoading || kbThreadsLoading)
+                                    if kbViewMode == .threads {
+                                        Stepper(
+                                            "Цепочек: \(kbThreadsLimit)",
+                                            value: $kbThreadsLimit,
+                                            in: 5...200,
+                                            step: 5
+                                        )
+                                        Stepper(
+                                            "Смещение: \(kbThreadsOffset)",
+                                            value: $kbThreadsOffset,
+                                            in: 0...5000,
+                                            step: 10
+                                        )
+                                    } else {
+                                        Stepper(
+                                            "Чанков: \(kbChunksLimit)",
+                                            value: $kbChunksLimit,
+                                            in: 5...200,
+                                            step: 5
+                                        )
+                                        Stepper(
+                                            "Смещение: \(kbChunksOffset)",
+                                            value: $kbChunksOffset,
+                                            in: 0...5000,
+                                            step: 10
+                                        )
+                                    }
                                     Spacer()
                                 }
-                                if let err = kbReportError {
+                                if kbViewMode == .threads, kbThreadsLoading {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Загружаю цепочки…")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                } else if kbViewMode == .chunks, kbChunksLoading {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Загружаю чанки…")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                if kbViewMode == .threads, let err = kbThreadsError {
                                     Text(err).foregroundColor(.red)
-                                } else if let r = kbReport {
-                                    Text("chunks=\(r.chunks)  summaries=\(r.summaries)  facts=\(r.facts)  qa=\(r.qa)")
-                                        .font(.system(.caption, design: .monospaced))
+                                } else if kbViewMode == .chunks, let err = kbChunksError {
+                                    Text(err).foregroundColor(.red)
+                                } else if kbViewMode == .threads, kbThreads.isEmpty {
+                                    Text("Нет данных — нажмите «Обновить».")
+                                        .font(.caption)
                                         .foregroundColor(.secondary)
-                                } else {
-                                    Text("Нет данных — нажмите «Обновить отчёт».")
+                                } else if kbViewMode == .chunks, kbChunks.isEmpty {
+                                    Text("Нет данных — нажмите «Обновить».")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
                             }
                             .padding(8)
+                        }
+
+                        if kbViewMode == .threads {
+                            HStack(alignment: .top, spacing: 12) {
+                                GroupBox("Цепочки") {
+                                    if kbThreads.isEmpty {
+                                        Text("— пусто —")
+                                            .foregroundColor(.secondary)
+                                            .font(.caption)
+                                            .padding(8)
+                                    } else {
+                                        List(selection: $kbSelectedThreadId) {
+                                            ForEach(kbThreads) { t in
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text("thread_id=\(t.thread_id)  chat=\(t.chat_id)  msgs=\(t.message_count)")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                    Text("type=\(t.thread_type)  range=\(t.start_message_id)..\(t.end_message_id)")
+                                                        .font(.system(.caption2, design: .monospaced))
+                                                        .foregroundColor(.secondary)
+                                                    if !t.summary.isEmpty {
+                                                        Text(t.summary)
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                            .lineLimit(2)
+                                                    }
+                                                }
+                                                .tag(t.thread_id)
+                                            }
+                                        }
+                                        .frame(minHeight: 220)
+                                    }
+                                }
+                                .frame(width: 300)
+
+                                GroupBox("Детали") {
+                                    ScrollView {
+                                        VStack(alignment: .leading, spacing: 12) {
+                                            if let t = selectedKbThread {
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("thread_id=\(t.thread_id)  chat=\(t.chat_id)  msgs=\(t.message_count)")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                    Text("type=\(t.thread_type)  range=\(t.start_message_id)..\(t.end_message_id)")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .foregroundColor(.secondary)
+                                                    Text("window=\(t.window_start_message_id)..\(t.window_end_message_id)")
+                                                        .font(.system(.caption2, design: .monospaced))
+                                                        .foregroundColor(.secondary)
+                                                    if let created = t.created_at, !created.isEmpty {
+                                                        Text("created_at=\(created)")
+                                                            .font(.system(.caption2, design: .monospaced))
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("Summary")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    Text(t.summary.isEmpty ? "—" : t.summary)
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .textSelection(.enabled)
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("Facts")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    if t.facts.isEmpty {
+                                                        Text("—")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    } else {
+                                                        ForEach(t.facts) { f in
+                                                            VStack(alignment: .leading, spacing: 4) {
+                                                                Text(f.text.isEmpty ? "—" : f.text)
+                                                                    .font(.system(.caption, design: .monospaced))
+                                                                    .textSelection(.enabled)
+                                                                if !f.type.isEmpty || !f.entities.isEmpty || !f.source_message_ids.isEmpty {
+                                                                    Text("type=\(f.type.isEmpty ? "—" : f.type)  entities=\(f.entities)  source=\(f.source_message_ids)")
+                                                                        .font(.system(.caption2, design: .monospaced))
+                                                                        .foregroundColor(.secondary)
+                                                                }
+                                                            }
+                                                            if f.id != t.facts.last?.id {
+                                                                Divider()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("QA")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    if t.qa.isEmpty {
+                                                        Text("—")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    } else {
+                                                        ForEach(t.qa) { qa in
+                                                            VStack(alignment: .leading, spacing: 4) {
+                                                                Text("Q: \(qa.question)")
+                                                                    .font(.system(.caption, design: .monospaced))
+                                                                    .textSelection(.enabled)
+                                                                Text("A: \(qa.answer)")
+                                                                    .font(.system(.caption, design: .monospaced))
+                                                                    .textSelection(.enabled)
+                                                                if !qa.source_message_ids.isEmpty {
+                                                                    Text("source=\(qa.source_message_ids)")
+                                                                        .font(.system(.caption2, design: .monospaced))
+                                                                        .foregroundColor(.secondary)
+                                                                }
+                                                            }
+                                                            if qa.id != t.qa.last?.id {
+                                                                Divider()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("Цепочка")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    Text(t.text.isEmpty ? "—" : t.text)
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .textSelection(.enabled)
+                                                }
+                                            } else {
+                                                Text("Выберите цепочку слева.")
+                                                    .font(.caption)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(8)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                        } else {
+                            HStack(alignment: .top, spacing: 12) {
+                                GroupBox("Чанки") {
+                                    if kbChunks.isEmpty {
+                                        Text("— пусто —")
+                                            .foregroundColor(.secondary)
+                                            .font(.caption)
+                                            .padding(8)
+                                    } else {
+                                        List(selection: $kbSelectedChunkId) {
+                                            ForEach(kbChunks) { c in
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text("chunk_id=\(c.chunk_id)  chat=\(c.chat_id)  msgs=\(c.message_count)")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                    Text("range=\(c.start_message_id)..\(c.end_message_id)")
+                                                        .font(.system(.caption2, design: .monospaced))
+                                                        .foregroundColor(.secondary)
+                                                    if !c.summary.isEmpty {
+                                                        Text(c.summary)
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                            .lineLimit(2)
+                                                    }
+                                                }
+                                                .tag(c.chunk_id)
+                                            }
+                                        }
+                                        .frame(minHeight: 220)
+                                    }
+                                }
+                                .frame(width: 300)
+
+                                GroupBox("Детали") {
+                                    ScrollView {
+                                        VStack(alignment: .leading, spacing: 12) {
+                                            if let c = selectedKbChunk {
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("chunk_id=\(c.chunk_id)  chat=\(c.chat_id)  msgs=\(c.message_count)")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                    Text("range=\(c.start_message_id)..\(c.end_message_id)")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .foregroundColor(.secondary)
+                                                    if let created = c.created_at, !created.isEmpty {
+                                                        Text("created_at=\(created)")
+                                                            .font(.system(.caption2, design: .monospaced))
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("Summary")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    Text(c.summary.isEmpty ? "—" : c.summary)
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .textSelection(.enabled)
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("Facts")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    if c.facts.isEmpty {
+                                                        Text("—")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    } else {
+                                                        ForEach(c.facts) { f in
+                                                            VStack(alignment: .leading, spacing: 4) {
+                                                                Text(f.text.isEmpty ? "—" : f.text)
+                                                                    .font(.system(.caption, design: .monospaced))
+                                                                    .textSelection(.enabled)
+                                                                if !f.type.isEmpty || !f.entities.isEmpty || !f.source_message_ids.isEmpty {
+                                                                    Text("type=\(f.type.isEmpty ? "—" : f.type)  entities=\(f.entities)  source=\(f.source_message_ids)")
+                                                                        .font(.system(.caption2, design: .monospaced))
+                                                                        .foregroundColor(.secondary)
+                                                                }
+                                                            }
+                                                            if f.id != c.facts.last?.id {
+                                                                Divider()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("QA")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    if c.qa.isEmpty {
+                                                        Text("—")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    } else {
+                                                        ForEach(c.qa) { qa in
+                                                            VStack(alignment: .leading, spacing: 4) {
+                                                                Text("Q: \(qa.question)")
+                                                                    .font(.system(.caption, design: .monospaced))
+                                                                    .textSelection(.enabled)
+                                                                Text("A: \(qa.answer)")
+                                                                    .font(.system(.caption, design: .monospaced))
+                                                                    .textSelection(.enabled)
+                                                                if !qa.source_message_ids.isEmpty {
+                                                                    Text("source=\(qa.source_message_ids)")
+                                                                        .font(.system(.caption2, design: .monospaced))
+                                                                        .foregroundColor(.secondary)
+                                                                }
+                                                            }
+                                                            if qa.id != c.qa.last?.id {
+                                                                Divider()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Divider()
+
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Text("Чанк")
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    Text(c.text.isEmpty ? "—" : c.text)
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .textSelection(.enabled)
+                                                }
+                                            } else {
+                                                Text("Выберите чанк слева.")
+                                                    .font(.caption)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(8)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -1374,6 +2028,32 @@ struct ContentView: View {
             }
             .padding(16)
         }
+        .onChange(of: flowEditorTab) { tab in
+            guard tab == .kb else { return }
+            guard let name = currentFlow?.name else { return }
+            if kbViewMode == .threads {
+                if kbThreadsFlowName != name || kbThreads.isEmpty {
+                    loadKbThreads(flowName: name)
+                }
+            } else {
+                if kbChunksFlowName != name || kbChunks.isEmpty {
+                    loadKbChunks(flowName: name)
+                }
+            }
+        }
+        .onChange(of: kbViewMode) { _ in
+            guard flowEditorTab == .kb else { return }
+            guard let name = currentFlow?.name else { return }
+            if kbViewMode == .threads {
+                if kbThreadsFlowName != name || kbThreads.isEmpty {
+                    loadKbThreads(flowName: name)
+                }
+            } else {
+                if kbChunksFlowName != name || kbChunks.isEmpty {
+                    loadKbChunks(flowName: name)
+                }
+            }
+        }
         .frame(width: 760, height: 640)
         .alert("Сбросить курсор?", isPresented: $isResetKbCursorConfirmPresented) {
             Button("Сбросить", role: .destructive) {
@@ -1404,7 +2084,7 @@ struct ContentView: View {
             dialogId: dialogId,
             photoId: photoId,
             projectPath: projectPath,
-            venvActivatePath: venvActivatePath
+            apiBaseUrl: apiBaseUrl
         )
         return Group {
             if let img {
@@ -1447,12 +2127,12 @@ struct ContentView: View {
             .contextMenu {
                 Button("Превью (последние 20)") {
                     previewDialogId = dialogId
-                    previewStore.open(dialogId: dialogId, projectPath: projectPath, venvActivatePath: venvActivatePath)
+                    previewStore.open(dialogId: dialogId, apiBaseUrl: apiBaseUrl)
                     previewPopover.showAtMouseLocation(content: AnyView(dialogPreviewPopover(dialogId: dialogId)))
                 }
-                Button("Refresh (Telegram → SQLite)") {
+                Button("Refresh (Telegram → Postgres)") {
                     previewDialogId = dialogId
-                    previewStore.open(dialogId: dialogId, projectPath: projectPath, venvActivatePath: venvActivatePath, forceRefresh: true)
+                    previewStore.open(dialogId: dialogId, apiBaseUrl: apiBaseUrl, forceRefresh: true)
                     previewPopover.showAtMouseLocation(content: AnyView(dialogPreviewPopover(dialogId: dialogId)))
                 }
             }
@@ -1480,11 +2160,11 @@ struct ContentView: View {
                 }
                 Spacer()
                 Button {
-                    previewStore.open(dialogId: dialogId, projectPath: projectPath, venvActivatePath: venvActivatePath, forceRefresh: true)
+                    previewStore.open(dialogId: dialogId, apiBaseUrl: apiBaseUrl, forceRefresh: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .help("Обновить (последние 20 из Telegram → SQLite)")
+                .help("Обновить (последние 20 из Telegram → Postgres)")
                 .buttonStyle(.borderless)
                 Button {
                     previewDialogId = nil

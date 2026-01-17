@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: tg_magician
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  tg-magician-api:
+    build: .
+    command: python -m tg_magician.api_server
+    env_file:
+      - .env
+    environment:
+      POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/tg_magician
+      TELEGRAM_SESSION_PATH: /app/.local/telethon-api.session
+    volumes:
+      - ./.local:/app/.local
+    ports:
+      - "8088:8088"
+    depends_on:
+      - postgres
+
+  tg-magician-telegram:
+    build: .
+    command: python -m tg_magician.service_telegram_watch
+    env_file:
+      - .env
+    environment:
+      POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/tg_magician
+      TELEGRAM_SESSION_PATH: /app/.local/telethon-worker.session
+    volumes:
+      - ./.local:/app/.local
+    depends_on:
+      - postgres
+
+  tg-magician-kb:
+    build: .
+    command: python -m tg_magician.service_kb_worker
+    env_file:
+      - .env
+    environment:
+      POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/tg_magician
+    volumes:
+      - ./.local:/app/.local
+    depends_on:
+      - postgres
+
+  tg-magician-index:
+    build: .
+    command: python -m tg_magician.service_index_worker
+    env_file:
+      - .env
+    environment:
+      POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/tg_magician
+    volumes:
+      - ./.local:/app/.local
+    depends_on:
+      - postgres
+
+volumes:
+  postgres-data:

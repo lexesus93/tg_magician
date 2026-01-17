@@ -4,100 +4,173 @@ import AppKit
 @MainActor
 final class AvatarStore: ObservableObject {
     private let cache = NSCache<NSString, NSImage>()
-    private var inFlight: Set<String> = []
+    private var queuedKeys: Set<String> = []
+    private var pending: [String: PendingRequest] = [:]
+    private var pendingFlushTask: Task<Void, Never>?
+    private var inFlightBatches: Int = 0
+    private var backlogBatches: [[PendingRequest]] = []
+    private var negativeCacheUntil: [String: Date] = [:]
     private var latestKeyByDialog: [Int: String] = [:]
+
+    private let maxBatchSize = 24
+    private let maxConcurrentBatches = 2
+    private let batchDelayMs: UInt64 = 150
+    private let negativeTtlSeconds: TimeInterval = 600
+
+    private struct PendingRequest {
+        let dialogId: Int
+        let photoId: Int
+        let key: String
+        let projectPath: String
+        let apiBaseUrl: String
+    }
 
     func image(
         dialogId: Int,
         photoId: Int?,
         projectPath: String,
-        venvActivatePath: String
+        apiBaseUrl: String
     ) -> NSImage? {
         guard dialogId != 0, let photoId else { return nil }
-        guard !projectPath.isEmpty, !venvActivatePath.isEmpty else { return nil }
+        guard !projectPath.isEmpty, !apiBaseUrl.isEmpty else { return nil }
 
         let key = "\(dialogId):\(photoId)"
         if let img = cache.object(forKey: key as NSString) {
             return img
         }
 
-        // Если у диалога сменился ключ — выкинем прошлый из памяти, чтобы не раздуваться.
+        if let until = negativeCacheUntil[key], until > Date() {
+            return nil
+        }
+
         if let prev = latestKeyByDialog[dialogId], prev != key {
             cache.removeObject(forKey: prev as NSString)
         }
         latestKeyByDialog[dialogId] = key
 
-        if inFlight.contains(key) {
+        if queuedKeys.contains(key) {
             return nil
         }
-        inFlight.insert(key)
-
-        Task.detached(priority: .utility) { [key, dialogId, photoId, projectPath, venvActivatePath] in
-            defer {
-                Task { @MainActor in
-                    self.inFlight.remove(key)
-                }
-            }
-
-            let shell = """
-            cd "\(projectPath.replacingOccurrences(of: "\"", with: "\\\""))" && \
-            source "\(venvActivatePath.replacingOccurrences(of: "\"", with: "\\\""))" && \
-            python -m tg_magician avatar-fetch \(dialogId)
-            """
-
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-lc", shell]
-            p.currentDirectoryURL = URL(fileURLWithPath: projectPath, isDirectory: true)
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-
-            do {
-                try p.run()
-            } catch {
-                return
-            }
-
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            _ = errPipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-
-            if p.terminationStatus != 0 {
-                return
-            }
-
-            let raw = String(data: outData, encoding: .utf8) ?? ""
-            let line = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                return
-            }
-
-            let url: URL
-            if trimmed.hasPrefix("/") {
-                url = URL(fileURLWithPath: trimmed)
-            } else {
-                url = URL(fileURLWithPath: projectPath).appendingPathComponent(trimmed)
-            }
-
-            guard let img = NSImage(contentsOf: url) else {
-                return
-            }
-
-            await MainActor.run {
-                // Защитимся от гонки: если за время загрузки photoId сменился, не кладём в кэш.
-                if "\(dialogId):\(photoId)" != (self.latestKeyByDialog[dialogId] ?? "") {
-                    return
-                }
-                self.cache.setObject(img, forKey: key as NSString)
-                self.objectWillChange.send()
-            }
-        }
+        queuedKeys.insert(key)
+        pending[key] = PendingRequest(
+            dialogId: dialogId,
+            photoId: photoId,
+            key: key,
+            projectPath: projectPath,
+            apiBaseUrl: apiBaseUrl
+        )
+        scheduleFlush()
 
         return nil
     }
-}
 
+    private func scheduleFlush() {
+        if pendingFlushTask != nil {
+            return
+        }
+        pendingFlushTask = Task { [batchDelayMs] in
+            try? await Task.sleep(nanoseconds: batchDelayMs * 1_000_000)
+            await MainActor.run {
+                self.pendingFlushTask = nil
+                self.flushPending()
+            }
+        }
+    }
+
+    private func flushPending() {
+        guard !pending.isEmpty else { return }
+        let values = Array(pending.values)
+        pending.removeAll()
+
+        let grouped = Dictionary(grouping: values) { req in
+            "\(req.apiBaseUrl)||\(req.projectPath)"
+        }
+
+        for (_, items) in grouped {
+            var batch: [PendingRequest] = []
+            for req in items {
+                batch.append(req)
+                if batch.count >= maxBatchSize {
+                    enqueueBatch(batch)
+                    batch = []
+                }
+            }
+            if !batch.isEmpty {
+                enqueueBatch(batch)
+            }
+        }
+    }
+
+    private func enqueueBatch(_ batch: [PendingRequest]) {
+        if inFlightBatches < maxConcurrentBatches {
+            startBatch(batch)
+        } else {
+            backlogBatches.append(batch)
+        }
+    }
+
+    private func startBatch(_ batch: [PendingRequest]) {
+        inFlightBatches += 1
+        Task.detached(priority: .utility) { [batch] in
+            let result = await Self.fetchBatch(batch)
+            await MainActor.run {
+                self.applyBatchResult(batch: batch, result: result)
+            }
+        }
+    }
+
+    private static func fetchBatch(_ batch: [PendingRequest]) async -> [String: String]? {
+        guard let first = batch.first else { return nil }
+        let ids = batch.map { String($0.dialogId) }.joined(separator: ",")
+        let cmd = "python -m tg_magician avatar-fetch-batch --ids \"\(ids)\""
+        do {
+            let client = ApiClient(baseUrl: first.apiBaseUrl)
+            let resp = try await client.exec(command: cmd)
+            guard resp.exit_code == 0 else { return nil }
+            guard let data = resp.stdout.data(using: .utf8) else { return nil }
+            return try JSONDecoder().decode([String: String].self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    private func applyBatchResult(batch: [PendingRequest], result: [String: String]?) {
+        let now = Date()
+        let until = now.addingTimeInterval(negativeTtlSeconds)
+        let res = result ?? [:]
+
+        for req in batch {
+            queuedKeys.remove(req.key)
+
+            let path = res[String(req.dialogId)] ?? ""
+            if path.isEmpty {
+                negativeCacheUntil[req.key] = until
+                continue
+            }
+
+            let url: URL = {
+                if path.hasPrefix("/") {
+                    return URL(fileURLWithPath: path)
+                }
+                return URL(fileURLWithPath: req.projectPath).appendingPathComponent(path)
+            }()
+
+            guard let img = NSImage(contentsOf: url) else {
+                negativeCacheUntil[req.key] = until
+                continue
+            }
+
+            if "\(req.dialogId):\(req.photoId)" != (latestKeyByDialog[req.dialogId] ?? "") {
+                continue
+            }
+            cache.setObject(img, forKey: req.key as NSString)
+            objectWillChange.send()
+        }
+
+        inFlightBatches = max(0, inFlightBatches - 1)
+        if inFlightBatches < maxConcurrentBatches, !backlogBatches.isEmpty {
+            let next = backlogBatches.removeFirst()
+            startBatch(next)
+        }
+    }
+}

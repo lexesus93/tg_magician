@@ -13,6 +13,10 @@ def point_uuid(chat_id: int, message_id: int) -> str:
     # Детерминированный UUID, чтобы upsert был идемпотентным.
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"tg://{chat_id}/{message_id}"))
 
+
+def point_uuid_thread(thread_id: int, *, prefix: str = "tg-thread") -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{prefix}://{thread_id}"))
+
 _COLL_SAFE_RE = re.compile(r"[\r\n]+")
 DEFAULT_COLLECTION_PREFIX = "[TG-MAGICIAN]"
 
