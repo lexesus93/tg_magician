@@ -138,6 +138,7 @@ final class AvatarStore: ObservableObject {
         let now = Date()
         let until = now.addingTimeInterval(negativeTtlSeconds)
         let res = result ?? [:]
+        var didUpdate = false
 
         for req in batch {
             queuedKeys.remove(req.key)
@@ -164,13 +165,16 @@ final class AvatarStore: ObservableObject {
                 continue
             }
             cache.setObject(img, forKey: req.key as NSString)
-            objectWillChange.send()
+            didUpdate = true
         }
 
         inFlightBatches = max(0, inFlightBatches - 1)
         if inFlightBatches < maxConcurrentBatches, !backlogBatches.isEmpty {
             let next = backlogBatches.removeFirst()
             startBatch(next)
+        }
+        if didUpdate {
+            objectWillChange.send()
         }
     }
 }

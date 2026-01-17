@@ -84,7 +84,27 @@ struct KBGraphWebView: NSViewRepresentable {
       <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+        <script>
+          function loadScript(url, onload, onerror) {
+            const s = document.createElement('script');
+            s.src = url;
+            s.async = true;
+            s.onload = onload;
+            s.onerror = onerror;
+            document.head.appendChild(s);
+          }
+          function loadVis(remaining, onDone) {
+            if (!remaining.length) {
+              const el = document.getElementById('graph');
+              if (el) {
+                el.textContent = 'Не удалось загрузить vis-network (нет сети или блок).';
+              }
+              return;
+            }
+            const [head, ...tail] = remaining;
+            loadScript(head, onDone, () => loadVis(tail, onDone));
+          }
+        </script>
         <style>
           :root { color-scheme: dark; }
           html, body, #graph { width: 100%; height: 100%; margin: 0; padding: 0; background: #1e1e1e; color: #eee; }
@@ -166,11 +186,13 @@ struct KBGraphWebView: NSViewRepresentable {
           const statsEl = document.getElementById('stats');
           const tooltipEl = document.getElementById('tooltip');
           let network = null;
-          let nodes = new vis.DataSet([]);
-          let edges = new vis.DataSet([]);
+          let nodes = null;
+          let edges = null;
           const expanded = new Set();
           const groupMap = new Map();
           let selectedGroupId = null;
+          let pendingGraphData = null;
+          let visReady = false;
 
           const filterState = {
             thread: true,
@@ -181,7 +203,13 @@ struct KBGraphWebView: NSViewRepresentable {
             message: true
           };
 
+          function ensureDatasets() {
+            if (!nodes) nodes = new vis.DataSet([]);
+            if (!edges) edges = new vis.DataSet([]);
+          }
+
           function buildNetwork() {
+            ensureDatasets();
             const options = {
               physics: { stabilization: false },
               layout: { improvedLayout: true },
@@ -211,6 +239,11 @@ struct KBGraphWebView: NSViewRepresentable {
           }
 
           function renderGraph(data) {
+            if (!visReady) {
+              pendingGraphData = data;
+              return;
+            }
+            ensureDatasets();
             nodes.clear();
             edges.clear();
             expanded.clear();
@@ -299,6 +332,7 @@ struct KBGraphWebView: NSViewRepresentable {
           }
 
           function applyFilters() {
+            if (!nodes) return;
             nodes.forEach(n => {
               const show = filterState[n.type] !== false;
               nodes.update({ id: n.id, hidden: !show });
@@ -344,6 +378,21 @@ struct KBGraphWebView: NSViewRepresentable {
           }
 
           window.renderGraphFromBase64 = renderGraphFromBase64;
+
+          loadVis(
+            [
+              'https://unpkg.com/vis-network/standalone/umd/vis-network.min.js',
+              'https://cdn.jsdelivr.net/npm/vis-network@9.1.9/standalone/umd/vis-network.min.js'
+            ],
+            () => {
+              visReady = true;
+              if (pendingGraphData) {
+                const data = pendingGraphData;
+                pendingGraphData = null;
+                renderGraph(data);
+              }
+            }
+          );
 
           document.getElementById('zoomIn').addEventListener('click', () => zoomBy(1.2));
           document.getElementById('zoomOut').addEventListener('click', () => zoomBy(1 / 1.2));
